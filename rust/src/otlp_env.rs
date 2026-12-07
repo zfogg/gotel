@@ -46,6 +46,14 @@ impl Signal {
                     .is_some_and(|v| v.eq_ignore_ascii_case("otlp")))
     }
 
+    pub(crate) fn endpoint_override<'a>(
+        self,
+        explicit_endpoint: Option<&'a str>,
+        default_endpoint: Option<&'a str>,
+    ) -> Option<&'a str> {
+        explicit_endpoint.or_else(|| default_endpoint.filter(|_| self.value("ENDPOINT").is_none()))
+    }
+
     pub(crate) fn protocol(self) -> Result<Protocol, InitError> {
         match self.value("PROTOCOL").as_deref() {
             None | Some("http/protobuf") => Ok(Protocol::HttpBinary),
@@ -151,10 +159,10 @@ fn invalid(message: &'static str) -> InitError {
 }
 
 #[cfg(feature = "process")]
-pub(crate) fn any_configured(config: &ApplicationConfig) -> bool {
+pub(crate) fn any_configured(config: &ApplicationConfig, has_default_endpoint: bool) -> bool {
     Signal::ALL
         .into_iter()
-        .any(|signal| signal.enabled(config, true))
+        .any(|signal| signal.enabled(config, !has_default_endpoint))
 }
 
 pub(crate) fn use_exponential_histogram() -> bool {

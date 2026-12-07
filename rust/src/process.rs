@@ -32,9 +32,27 @@ impl Runtime {
     /// Call once outside an async runtime. After shutdown this registry cannot be
     /// started again. Use an owned `Application` for independent or repeatable providers.
     pub fn start(config: ApplicationConfig) -> Result<Option<Self>, InitError> {
+        Self::start_selected(config, None)
+    }
+
+    /// Start with a default OTLP base endpoint for each enabled signal.
+    ///
+    /// The environment overrides this default, including signal-specific endpoints.
+    /// An explicit [ApplicationConfig::endpoint] takes precedence over both.
+    pub fn start_with_default_endpoint(
+        config: ApplicationConfig,
+        default_endpoint: &str,
+    ) -> Result<Option<Self>, InitError> {
+        Self::start_selected(config, Some(default_endpoint))
+    }
+
+    fn start_selected(
+        config: ApplicationConfig,
+        default_endpoint: Option<&str>,
+    ) -> Result<Option<Self>, InitError> {
         let disabled = std::env::var("OTEL_SDK_DISABLED")
             .is_ok_and(|value| value.trim().eq_ignore_ascii_case("true"));
-        let configured = crate::otlp_env::any_configured(&config);
+        let configured = crate::otlp_env::any_configured(&config, default_endpoint.is_some());
         if disabled || !configured {
             return Ok(None);
         }
@@ -45,7 +63,7 @@ impl Runtime {
         if APPLICATION.get().is_some() {
             return Err(io::Error::other("process telemetry was already started").into());
         }
-        let app = Application::otlp_selected(config, true)?;
+        let app = Application::otlp_selected(config, default_endpoint.is_none(), default_endpoint)?;
         APPLICATION
             .set(app)
             .map_err(|_| io::Error::other("process telemetry was already started"))?;

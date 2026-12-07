@@ -138,9 +138,13 @@ fn read_http_request(stream: &mut std::net::TcpStream) -> (String, Vec<u8>) {
 #[test]
 #[ignore = "invoked in a subprocess with a controlled OTLP environment"]
 fn env_export_worker() {
-    let runtime = process::Runtime::start(ApplicationConfig::new("env-export-test"))
-        .unwrap()
-        .unwrap();
+    let config = ApplicationConfig::new("env-export-test");
+    let runtime = match std::env::var("GOTEL_TEST_DEFAULT_ENDPOINT") {
+        Ok(endpoint) => process::Runtime::start_with_default_endpoint(config, &endpoint),
+        Err(_) => process::Runtime::start(config),
+    }
+    .unwrap()
+    .unwrap();
     process::Span::start("test.operation").finish("ok", None);
     process::meter("test")
         .unwrap()
@@ -233,10 +237,8 @@ async fn env_selects_independent_http_json_and_grpc_pipelines() {
             .env("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT", http_endpoint)
             .env("OTEL_EXPORTER_OTLP_TRACES_PROTOCOL", "http/json")
             .env("OTEL_EXPORTER_OTLP_TRACES_HEADERS", "x-scope=traces")
-            .env(
-                "OTEL_EXPORTER_OTLP_METRICS_ENDPOINT",
-                grpc_address.to_string(),
-            )
+            .env("GOTEL_TEST_DEFAULT_ENDPOINT", grpc_address.to_string())
+            .env("OTEL_LOGS_EXPORTER", "none")
             .env("OTEL_EXPORTER_OTLP_METRICS_INSECURE", "true")
             .env("OTEL_EXPORTER_OTLP_METRICS_COMPRESSION", "gzip")
             .env("OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE", "delta")

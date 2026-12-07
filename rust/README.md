@@ -81,7 +81,9 @@ Enable `process` for executables that want an opt-in process registry. Start
 `gotel::process::Runtime` at the synchronous entry point, before creating an
 async runtime. It starts signals with a shared or signal-specific OTLP endpoint
 or an explicit `OTEL_TRACES_EXPORTER=otlp`, `OTEL_METRICS_EXPORTER=otlp`, or
-`OTEL_LOGS_EXPORTER=otlp` selection. Use `gotel::process::Span` for unprefixed, explicitly
+`OTEL_LOGS_EXPORTER=otlp` selection. Applications that ship with a collector
+can use `Runtime::start_with_default_endpoint` so standard environment endpoints
+take precedence. Use `gotel::process::Span` for unprefixed, explicitly
 parented operation spans with optional correlated error records.
 
 `gotel::propagation::TraceHeaders` carries W3C trace context across application

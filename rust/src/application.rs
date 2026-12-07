@@ -143,12 +143,13 @@ impl Application {
     /// Call outside a Tokio runtime. Gotel retains a reactor only when one or
     /// more signals select gRPC. HTTP/protobuf remains the default.
     pub fn otlp(config: ApplicationConfig) -> Result<Self, InitError> {
-        Self::otlp_selected(config, false)
+        Self::otlp_selected(config, false, None)
     }
 
     pub(crate) fn otlp_selected(
         config: ApplicationConfig,
         explicit_only: bool,
+        default_endpoint: Option<&str>,
     ) -> Result<Self, InitError> {
         use crate::otlp_env::Signal;
         use opentelemetry_otlp::{Protocol, WithExportConfig, WithHttpConfig, WithTonicConfig};
@@ -206,18 +207,20 @@ impl Application {
         // The SDK handles environment endpoint paths, headers, compression, and
         // timeouts. Gotel only supplies client TLS material or an explicit override.
         macro_rules! exporter {
-            ($signal:ident, $protocol:ident, $exporter:ident) => {
+            ($signal:ident, $protocol:ident, $exporter:ident) => {{
+                let endpoint =
+                    Signal::$signal.endpoint_override(config.endpoint.as_deref(), default_endpoint);
                 match $protocol {
                     None => None,
                     Some(Protocol::Grpc) => {
                         let builder = opentelemetry_otlp::$exporter::builder()
                             .with_tonic()
                             .with_protocol(Protocol::Grpc);
-                        let builder = match config.endpoint.as_ref() {
-                            Some(endpoint) => builder.with_endpoint(endpoint.clone()),
+                        let builder = match endpoint {
+                            Some(endpoint) => builder.with_endpoint(endpoint.to_owned()),
                             None => builder,
                         };
-                        let builder = match Signal::$signal.grpc_tls(config.endpoint.as_deref())? {
+                        let builder = match Signal::$signal.grpc_tls(endpoint)? {
                             Some(tls) => builder.with_tls_config(tls),
                             None => builder,
                         };
@@ -232,7 +235,7 @@ impl Application {
                         let builder = opentelemetry_otlp::$exporter::builder()
                             .with_http()
                             .with_protocol(protocol);
-                        let builder = match config.endpoint.as_deref() {
+                        let builder = match endpoint {
                             Some(base) => builder
                                 .with_endpoint(signal_endpoint(base, Signal::$signal.path())?),
                             None => builder,
@@ -244,7 +247,7 @@ impl Application {
                         Some(builder.build()?)
                     }
                 }
-            };
+            }};
         }
 
         let traces = exporter!(Traces, trace_protocol, SpanExporter);
