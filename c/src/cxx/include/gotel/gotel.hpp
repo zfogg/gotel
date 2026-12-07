@@ -10,7 +10,7 @@
 
 namespace gotel {
 
-struct error {
+struct GOTEL_CXX_API error {
   otlp_status_t code;
   [[nodiscard]] std::string message() const;
 };
@@ -26,7 +26,7 @@ private:
   gotel_context_t value_{};
 };
 
-class scope {
+class GOTEL_CXX_API scope {
 public:
   scope() = default;
   ~scope() { reset(); }
@@ -59,7 +59,7 @@ private:
   bool active_ = false;
 };
 
-class host {
+class GOTEL_CXX_API host {
 public:
   static std::expected<host, error> create(const gotel_options_t &options);
   ~host() {

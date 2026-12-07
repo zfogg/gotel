@@ -16,6 +16,7 @@ if(GOTEL_PREFER_CLANG AND NOT DEFINED CMAKE_C_COMPILER AND NOT CMAKE_GENERATOR M
 endif()
 project(gotel VERSION 0.14.4 LANGUAGES C CXX)
 include(${CMAKE_CURRENT_SOURCE_DIR}/deps/cmake-utils/CacheLauncher.cmake)
+include(${CMAKE_CURRENT_SOURCE_DIR}/deps/cmake-utils/CxxApi.cmake)
 cmake_utils_configure_cache_launcher()
 option(GOTEL_BUILD_DOCS "Enable API documentation and publication targets" OFF)
 if(GOTEL_BUILD_DOCS)
@@ -57,7 +58,7 @@ include(cmake/TextDependencies.cmake)
 if(NOT TARGET sequel::sequel)
   FetchContent_Declare(sequel
     GIT_REPOSITORY https://github.com/zfogg/sequel.git
-    GIT_TAG f0865335e0c90b872ad2d4b40d2590509439f1fe)
+    GIT_TAG db528b5c4ab344c36283156c2d594fba0a49b2be)
   FetchContent_MakeAvailable(sequel)
 endif()
 
