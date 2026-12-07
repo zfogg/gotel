@@ -10,7 +10,8 @@ readme = "README.md"
 
 [features]
 default = ["otlp"]
-otlp = ["dep:opentelemetry-otlp", "dep:reqwest"]
+otlp = ["dep:opentelemetry-otlp", "dep:reqwest", "dep:tokio", "dep:tonic"]
+process = ["otlp"]
 http-reqwest = ["dep:reqwest"]
 http-ureq = ["dep:ureq"]
 tracing = ["dep:tracing", "dep:tracing-opentelemetry", "dep:tracing-subscriber", "dep:opentelemetry-appender-tracing"]
@@ -26,7 +27,9 @@ redis = ["dep:redis"]
 sequel = { git = "https://github.com/zfogg/sequel", tag = "v0.2.1", version = "0.2.1" }
 opentelemetry = { version = "0.33.1", features = ["trace", "metrics", "logs"] }
 opentelemetry_sdk = { version = "0.33.1", features = ["trace", "metrics", "logs"] }
-opentelemetry-otlp = { version = "0.33.1", default-features = false, features = ["trace", "metrics", "logs", "http-proto", "reqwest-blocking-client", "reqwest-rustls"], optional = true }
+opentelemetry-otlp = { version = "0.33.1", default-features = false, features = ["trace", "metrics", "logs", "http-proto", "http-json", "grpc-tonic", "gzip-http", "gzip-tonic", "zstd-http", "zstd-tonic", "tls-aws-lc", "tls-webpki-roots", "reqwest-blocking-client", "reqwest-rustls"], optional = true }
+tokio = { version = "1", features = ["rt-multi-thread", "net", "time"], optional = true }
+tonic = { version = "0.14.1", default-features = false, features = ["transport", "tls-aws-lc", "tls-webpki-roots"], optional = true }
 serde_json = "1"
 url = "2"
 reqwest = { version = "0.13.1", default-features = false, features = ["blocking", "rustls"], optional = true }
@@ -54,6 +57,7 @@ opentelemetry-proto = { version = "0.33.1", features = ["gen-tonic-messages"] }
 prost = "0.14"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "time", "sync"] }
 tower = { version = "0.5", features = ["util"] }
+tonic = { version = "0.14.1", default-features = false, features = ["router"] }
 sqlx = { version = "0.8.6", default-features = false, features = ["sqlite", "runtime-tokio"] }
 axum = { version = "0.8.9", default-features = false, features = ["matched-path", "http1", "tokio"] }
 clickhouse = { version = "0.15.3", default-features = false, features = ["test-util"] }

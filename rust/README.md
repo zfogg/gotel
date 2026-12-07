@@ -45,10 +45,19 @@ app.shutdown()?;
 # }
 ```
 
-`Application::otlp` owns trace, metric and log providers and honors standard OTEL
-configuration, including OTEL_SDK_DISABLED and OTEL_TRACES_EXPORTER,\nOTEL_METRICS_EXPORTER and OTEL_LOGS_EXPORTER set to none. It never installs global providers. Initialize and shut down its
-blocking HTTP client outside an async runtime, or in a blocking task. Disable
-default features to supply your own providers through `Application::with_providers`.
+`Application::otlp` owns trace, metric and log providers. It honors
+`OTEL_SDK_DISABLED` and `OTEL_TRACES_EXPORTER`, `OTEL_METRICS_EXPORTER` and
+`OTEL_LOGS_EXPORTER` set to `none`. Initialize and shut it down outside an
+async runtime. It never installs global providers.
+
+Use the standard `OTEL_EXPORTER_OTLP_*` settings for each pipeline. Per-signal
+settings override the shared settings. The SDK handles endpoint paths, headers,
+timeouts, compression and metric temporality. Gotel selects `http/protobuf`
+(the default), `http/json` or `grpc`, and supports PEM files for custom trust and
+client authentication through `CERTIFICATE`, `CLIENT_CERTIFICATE` and
+`CLIENT_KEY`. A programmatic `ApplicationConfig::endpoint` overrides endpoint
+environment variables. Set `OTEL_EXPORTER_OTLP_METRICS_DEFAULT_HISTOGRAM_AGGREGATION`
+to `base2_exponential_bucket_histogram` for exponential histograms.
 
 Query helpers return driver results and errors unchanged. SQL literals are
 sanitized before export; malformed input omits query text and includes canonical
@@ -65,3 +74,17 @@ are never recorded automatically.
 Use application-owned route templates and operation identifiers. HTTP client name
 helpers remove URL credentials, query strings and fragments, and normalize common
 numeric/UUID identifiers; arbitrary path segments must already be safe to export.
+
+## Process telemetry
+
+Enable `process` for executables that want an opt-in process registry. Start
+`gotel::process::Runtime` at the synchronous entry point, before creating an
+async runtime. It starts signals with a shared or signal-specific OTLP endpoint
+or an explicit `OTEL_TRACES_EXPORTER=otlp`, `OTEL_METRICS_EXPORTER=otlp`, or
+`OTEL_LOGS_EXPORTER=otlp` selection. Use `gotel::process::Span` for unprefixed, explicitly
+parented operation spans with optional correlated error records.
+
+`gotel::propagation::TraceHeaders` carries W3C trace context across application
+boundaries. `gotel::metrics::WindowGauge` publishes a pending observation once.
+After recording a complete group of windows, `gotel::process::export_completed_windows`
+requests a collection off the application thread.

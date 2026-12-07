@@ -7,9 +7,16 @@
 #![doc(html_root_url = "https://zfogg.github.io/gotel/rust")]
 
 mod application;
+pub mod metrics;
 mod naming;
 mod operation;
+#[cfg(feature = "otlp")]
+mod otlp_env;
 mod outcome;
+#[cfg(feature = "process")]
+pub mod process;
+/// W3C trace context carriers.
+pub mod propagation;
 mod sql;
 pub mod tracers;
 
