@@ -202,3 +202,25 @@ cancellation, and `into_inner` restores the original native connection.
 
 Durations use seconds. HTTP, SQL and Redis metrics use bounded operation/method
 labels, without SQL text, fingerprints, keys, URLs or bind values.
+
+## Synchronous ureq 3 and tracing subscribers
+
+Enable \`http-ureq\` for \`gotel::tracers::ureq::Tracer\`. Pass a source-owned method
+and route template, an agent request builder, and a closure that sends and reads
+the response. The adapter returns the original status, body value or error.
+Use \`gotel::tracers::ureq::inject\` for propagation alone. Disable agent redirects
+when a different origin should not receive the trace context.
+
+Enable \`tracing\` for the composable \`gotel::tracers::tracing::spans\` and \`logs\`
+layers. Both take caller-owned allowlists and reject exporter targets. Install
+them alongside a local log layer. Use \`OpenTelemetrySpanExt::set_parent\` to hand
+a native gotel context to a tracing span and \`OpenTelemetrySpanExt::context\` for
+the reverse. Enter a span or attach a native context only while synchronous
+work executes. For futures, instrument the future so context follows polling.
+
+## SQLx 0.9
+
+Enable \`db-sqlx-09\` and use \`gotel::tracers::sqlx09::Tracer\`. Pass the exact
+\`SqlSafeStr\` to \`query\`; the closure receives its \`SqlStr\` for the normal
+SQLx pool or transaction call. SQLx 0.9 requires consuming a query to recover
+its SQL text. The existing \`db-sqlx\` feature still supports SQLx 0.8 executors.

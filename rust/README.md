@@ -46,7 +46,7 @@ app.shutdown()?;
 ```
 
 `Application::otlp` owns trace, metric and log providers and honors standard OTEL
-configuration. It never installs global providers. Initialize and shut down its
+configuration, including OTEL_SDK_DISABLED and OTEL_TRACES_EXPORTER,\nOTEL_METRICS_EXPORTER and OTEL_LOGS_EXPORTER set to none. It never installs global providers. Initialize and shut down its
 blocking HTTP client outside an async runtime, or in a blocking task. Disable
 default features to supply your own providers through `Application::with_providers`.
 

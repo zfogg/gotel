@@ -127,11 +127,16 @@ impl Application {
     pub fn otlp(config: ApplicationConfig) -> Result<Self, InitError> {
         use opentelemetry_otlp::{WithExportConfig, WithHttpConfig};
         let names = Namer::new(config.service_name.clone())?;
-        let mut client = reqwest::blocking::Client::builder();
-        if config.bypass_proxy {
-            client = client.no_proxy();
-        }
-        let client = client.build()?;
+        let disabled = std::env::var("OTEL_SDK_DISABLED")
+            .is_ok_and(|value| value.trim().eq_ignore_ascii_case("true"));
+        let enabled = |signal: &str| {
+            !disabled
+                && !std::env::var(signal)
+                    .is_ok_and(|value| value.trim().eq_ignore_ascii_case("none"))
+        };
+        let traces_enabled = enabled("OTEL_TRACES_EXPORTER");
+        let metrics_enabled = enabled("OTEL_METRICS_EXPORTER");
+        let logs_enabled = enabled("OTEL_LOGS_EXPORTER");
         let resource = opentelemetry_sdk::Resource::builder()
             .with_service_name(config.service_name)
             .with_attributes([
@@ -154,37 +159,84 @@ impl Application {
             ])
             .with_attributes(config.resources)
             .build();
-        let mut traces = opentelemetry_otlp::SpanExporter::builder()
-            .with_http()
-            .with_http_client(client.clone());
-        let mut metrics = opentelemetry_otlp::MetricExporter::builder()
-            .with_http()
-            .with_http_client(client.clone());
-        let mut logs = opentelemetry_otlp::LogExporter::builder()
-            .with_http()
-            .with_http_client(client);
-        if let Some(base) = config.endpoint {
-            traces = traces.with_endpoint(signal_endpoint(&base, "traces")?);
-            metrics = metrics.with_endpoint(signal_endpoint(&base, "metrics")?);
-            logs = logs.with_endpoint(signal_endpoint(&base, "logs")?);
+        let tracer = SdkTracerProvider::builder().with_resource(resource.clone());
+        let meter = SdkMeterProvider::builder().with_resource(resource.clone());
+        let logger = SdkLoggerProvider::builder().with_resource(resource);
+        if !(traces_enabled || metrics_enabled || logs_enabled) {
+            return Ok(Self {
+                tracer: tracer
+                    .with_sampler(opentelemetry_sdk::trace::Sampler::AlwaysOff)
+                    .build(),
+                meter: meter.build(),
+                logger: logger.build(),
+                names,
+            });
         }
-        // Build exporters before starting any provider workers; a configuration
-        // failure cannot leave a half-created provider running in the background.
-        let trace_exporter = traces.build()?;
-        let metric_exporter = metrics.build()?;
-        let log_exporter = logs.build()?;
-        let tracer = SdkTracerProvider::builder()
-            .with_resource(resource.clone())
-            .with_batch_exporter(trace_exporter)
-            .build();
-        let meter = SdkMeterProvider::builder()
-            .with_resource(resource.clone())
-            .with_periodic_exporter(metric_exporter)
-            .build();
-        let logger = SdkLoggerProvider::builder()
-            .with_resource(resource)
-            .with_batch_exporter(log_exporter)
-            .build();
+
+        let mut client = reqwest::blocking::Client::builder();
+        if config.bypass_proxy {
+            client = client.no_proxy();
+        }
+        let client = client.build()?;
+        let endpoint = |signal| {
+            config
+                .endpoint
+                .as_deref()
+                .map(|base| signal_endpoint(base, signal))
+                .transpose()
+        };
+
+        // Build all requested exporters before starting any provider workers.
+        let traces = if traces_enabled {
+            let mut exporter = opentelemetry_otlp::SpanExporter::builder()
+                .with_http()
+                .with_http_client(client.clone());
+            if let Some(endpoint) = endpoint("traces")? {
+                exporter = exporter.with_endpoint(endpoint);
+            }
+            Some(exporter.build()?)
+        } else {
+            None
+        };
+        let metrics = if metrics_enabled {
+            let mut exporter = opentelemetry_otlp::MetricExporter::builder()
+                .with_http()
+                .with_http_client(client.clone());
+            if let Some(endpoint) = endpoint("metrics")? {
+                exporter = exporter.with_endpoint(endpoint);
+            }
+            Some(exporter.build()?)
+        } else {
+            None
+        };
+        let logs = if logs_enabled {
+            let mut exporter = opentelemetry_otlp::LogExporter::builder()
+                .with_http()
+                .with_http_client(client);
+            if let Some(endpoint) = endpoint("logs")? {
+                exporter = exporter.with_endpoint(endpoint);
+            }
+            Some(exporter.build()?)
+        } else {
+            None
+        };
+        let tracer = if let Some(traces) = traces {
+            tracer.with_batch_exporter(traces).build()
+        } else {
+            tracer
+                .with_sampler(opentelemetry_sdk::trace::Sampler::AlwaysOff)
+                .build()
+        };
+        let meter = if let Some(metrics) = metrics {
+            meter.with_periodic_exporter(metrics).build()
+        } else {
+            meter.build()
+        };
+        let logger = if let Some(logs) = logs {
+            logger.with_batch_exporter(logs).build()
+        } else {
+            logger.build()
+        };
         Ok(Self {
             tracer,
             meter,
