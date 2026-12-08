@@ -1,4 +1,7 @@
 #include <gotel/testing.h>
+#if defined(GOTEL_WITH_SQLITE)
+#include <gotel/sqlite.h>
+#endif
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
