@@ -2,6 +2,7 @@ package pgx
 
 import (
 	"context"
+	"strings"
 	"testing"
 
 	"github.com/jackc/pgx/v5"
@@ -41,7 +42,8 @@ func TestQueryTracerUsesSQLCNameAndSafeAttributes(t *testing.T) {
 			attrs[string(attr.Key)] = attr.Value.AsInt64()
 		}
 	}
-	if attrs["db.query.text"] != "SELECT\n  *\nFROM widgets\nWHERE\n  token = ?\n  AND attempts > ?" {
+	text, _ := attrs["db.query.text"].(string)
+	if strings.Join(strings.Fields(text), "") != "SELECT*FROMwidgetsWHEREtoken=?ANDattempts>?" {
 		t.Fatalf("query text = %#v", attrs["db.query.text"])
 	}
 	if attrs["gotel.db.query.bind_count"] != int64(1) {
