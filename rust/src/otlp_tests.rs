@@ -11,68 +11,90 @@ use std::{
     net::TcpListener,
     sync::{
         atomic::{AtomicBool, Ordering},
-        Arc, Mutex,
+        Arc,
     },
     time::{Duration, Instant},
 };
 
+pub(crate) struct TestHttpCollector {
+    pub(crate) endpoint: String,
+    done: Arc<AtomicBool>,
+    worker: std::thread::JoinHandle<Vec<(String, Vec<u8>)>>,
+}
+
+impl TestHttpCollector {
+    pub(crate) fn start() -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let done = Arc::new(AtomicBool::new(false));
+        let stopped = done.clone();
+        let worker = std::thread::spawn(move || {
+            let mut requests = Vec::new();
+            let deadline = Instant::now() + Duration::from_secs(30);
+            while !stopped.load(Ordering::Relaxed) && Instant::now() < deadline {
+                let (mut stream, _) = match listener.accept() {
+                    Ok(connection) => connection,
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                        continue;
+                    }
+                    Err(e) => panic!("collector accept: {e}"),
+                };
+                stream.set_nonblocking(false).unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
+                let mut header = Vec::new();
+                while !header.ends_with(b"\r\n\r\n") {
+                    assert!(header.len() < 65536);
+                    let mut byte = [0];
+                    stream.read_exact(&mut byte).unwrap();
+                    header.push(byte[0]);
+                }
+                let header = String::from_utf8(header).unwrap();
+                let path = header
+                    .lines()
+                    .next()
+                    .unwrap()
+                    .split_whitespace()
+                    .nth(1)
+                    .unwrap()
+                    .to_owned();
+                let length: usize = header
+                    .lines()
+                    .find_map(|line| {
+                        let (name, value) = line.split_once(':')?;
+                        name.eq_ignore_ascii_case("content-length")
+                            .then(|| value.trim().parse().unwrap())
+                    })
+                    .unwrap();
+                assert!(length <= 8 * 1024 * 1024);
+                let mut body = vec![0; length];
+                stream.read_exact(&mut body).unwrap();
+                requests.push((path, body));
+                stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/x-protobuf\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+            }
+            requests
+        });
+        Self {
+            endpoint: format!("http://{address}"),
+            done,
+            worker,
+        }
+    }
+
+    pub(crate) fn stop(self) -> Vec<(String, Vec<u8>)> {
+        self.done.store(true, Ordering::Relaxed);
+        self.worker.join().unwrap()
+    }
+}
+
 #[test]
 fn exports_all_signals_to_prefixed_endpoint() {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let address = listener.local_addr().unwrap();
-    listener.set_nonblocking(true).unwrap();
-    let done = Arc::new(AtomicBool::new(false));
-    let received = Arc::new(Mutex::new(Vec::new()));
-    let stopped = done.clone();
-    let requests = received.clone();
-    let collector = std::thread::spawn(move || {
-        let deadline = Instant::now() + Duration::from_secs(30);
-        while !stopped.load(Ordering::Relaxed) && Instant::now() < deadline {
-            let (mut stream, _) = match listener.accept() {
-                Ok(connection) => connection,
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                    std::thread::sleep(Duration::from_millis(5));
-                    continue;
-                }
-                Err(e) => panic!("collector accept: {e}"),
-            };
-            stream.set_nonblocking(false).unwrap();
-            stream
-                .set_read_timeout(Some(Duration::from_secs(5)))
-                .unwrap();
-            let mut header = Vec::new();
-            while !header.ends_with(b"\r\n\r\n") {
-                assert!(header.len() < 65536);
-                let mut byte = [0];
-                stream.read_exact(&mut byte).unwrap();
-                header.push(byte[0]);
-            }
-            let header = String::from_utf8(header).unwrap();
-            let path = header
-                .lines()
-                .next()
-                .unwrap()
-                .split_whitespace()
-                .nth(1)
-                .unwrap()
-                .to_owned();
-            let length: usize = header
-                .lines()
-                .find_map(|line| {
-                    let (name, value) = line.split_once(':')?;
-                    name.eq_ignore_ascii_case("content-length")
-                        .then(|| value.trim().parse().unwrap())
-                })
-                .unwrap();
-            assert!(length <= 8 * 1024 * 1024);
-            let mut body = vec![0; length];
-            stream.read_exact(&mut body).unwrap();
-            requests.lock().unwrap().push((path, body));
-            stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/x-protobuf\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
-        }
-    });
+    let collector = TestHttpCollector::start();
     let mut config = ApplicationConfig::new("rust-export-test");
-    config.endpoint = Some(format!("http://{address}/collector"));
+    config.endpoint = Some(format!("{}/collector", collector.endpoint));
     config.bypass_proxy = true;
     let batch = BatchDelivery {
         queue_records: 32,
@@ -126,7 +148,7 @@ fn exports_all_signals_to_prefixed_endpoint() {
         .wait(Duration::from_secs(10))
         .unwrap();
     let mut config = ApplicationConfig::new("split-test");
-    config.endpoint = Some(format!("http://{address}/split"));
+    config.endpoint = Some(format!("{}/split", collector.endpoint));
     config.bypass_proxy = true;
     config.signals = OtlpSignals {
         traces: false,
@@ -176,9 +198,7 @@ fn exports_all_signals_to_prefixed_endpoint() {
         .unwrap()
         .wait(Duration::from_secs(10))
         .unwrap();
-    done.store(true, Ordering::Relaxed);
-    collector.join().unwrap();
-    let requests = received.lock().unwrap();
+    let requests = collector.stop();
     assert!(!requests
         .iter()
         .any(|(path, _)| { path == "/split/v1/traces" || path == "/split/v1/metrics" }));

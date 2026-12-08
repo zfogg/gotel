@@ -22,6 +22,8 @@ pub mod tracers;
 
 pub use application::*;
 pub use delivery::*;
+#[cfg(feature = "otlp-grpc")]
+pub use grpc::{OtlpTransport, OtlpTransports};
 pub use naming::*;
 /// OpenTelemetry API types used by Gotel's public interface.
 pub use opentelemetry;

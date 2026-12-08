@@ -69,6 +69,10 @@ have succeeded stops that split export without replaying its accepted prefix.
 The SDK keeps its own upper bound on the original serialized batch. Queue
 capacity still counts records and does not bound their in-memory byte size.
 
+Use `Application::otlp_with_transports` when the host selects different
+protocols for individual signals. Each HTTP/protobuf exporter and each gRPC
+exporter still uses its signal endpoint and header settings.
+
 Enable `otlp-grpc` to use `Application::otlp_grpc(config, delivery)`. The endpoint
 is the gRPC collector authority, such as `http://localhost:4317`. A dedicated
 Tokio driver handles network I/O. The SDK uses the same background queues as

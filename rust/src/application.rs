@@ -153,6 +153,13 @@ impl Default for OtlpSignals {
     }
 }
 
+#[cfg(feature = "otlp")]
+impl OtlpSignals {
+    pub(crate) fn any(self) -> bool {
+        self.traces || self.metrics || self.logs
+    }
+}
+
 /// OTLP configuration. Exporters also honor the standard OTEL environment.
 #[cfg(feature = "otlp")]
 pub struct ApplicationConfig {
@@ -202,54 +209,12 @@ impl Application {
         config: ApplicationConfig,
         delivery: DeliveryConfig,
     ) -> Result<Self, InitError> {
-        use opentelemetry_otlp::{WithExportConfig, WithHttpConfig};
         delivery.validate()?;
+        let (exporters, payload) = http_exporters(&config, delivery, config.signals)?;
         let names = Namer::new(config.service_name.clone())?;
-        let mut client = reqwest::blocking::Client::builder();
-        if let Some(timeout) = delivery.request_timeout {
-            client = client.timeout(timeout);
-        }
-        if config.bypass_proxy {
-            client = client.no_proxy();
-        }
-        let client = client.build()?;
         let resource = telemetry_resource(config.service_name, config.resources);
-        let payload = Arc::new(PayloadCounters::default());
-        let http_client = |signal| PayloadClient {
-            inner: client.clone(),
-            signal,
-            max_bytes: delivery.max_request_bytes,
-            counters: Arc::clone(&payload),
-        };
-        let mut traces = opentelemetry_otlp::SpanExporter::builder()
-            .with_http()
-            .with_http_client(http_client(Signal::Traces));
-        let mut metrics = opentelemetry_otlp::MetricExporter::builder()
-            .with_http()
-            .with_http_client(http_client(Signal::Metrics));
-        let mut logs = opentelemetry_otlp::LogExporter::builder()
-            .with_http()
-            .with_http_client(http_client(Signal::Logs));
-        if let Some(base) = config.endpoint {
-            traces = traces.with_endpoint(signal_endpoint(&base, "traces")?);
-            metrics = metrics.with_endpoint(signal_endpoint(&base, "metrics")?);
-            logs = logs.with_endpoint(signal_endpoint(&base, "logs")?);
-        }
-        // Build exporters before starting any provider workers; a configuration
-        // failure cannot leave a half-created provider running in the background.
-        let trace_exporter = config.signals.traces.then(|| traces.build()).transpose()?;
-        let metric_exporter = config
-            .signals
-            .metrics
-            .then(|| metrics.build())
-            .transpose()?;
-        let log_exporter = config.signals.logs.then(|| logs.build()).transpose()?;
         Ok(Self::with_otlp_exporters(
-            names,
-            resource,
-            delivery,
-            delivery.max_request_bytes.map(|_| payload),
-            (trace_exporter, metric_exporter, log_exporter),
+            names, resource, delivery, payload, exporters,
         ))
     }
 
@@ -316,6 +281,66 @@ impl Application {
     pub fn payload_stats(&self) -> Option<PayloadStats> {
         self.payload.as_ref().map(|counters| counters.snapshot())
     }
+}
+
+#[cfg(feature = "otlp")]
+pub(crate) type OtlpExporters = (
+    Option<opentelemetry_otlp::SpanExporter>,
+    Option<opentelemetry_otlp::MetricExporter>,
+    Option<opentelemetry_otlp::LogExporter>,
+);
+
+#[cfg(feature = "otlp")]
+pub(crate) fn http_exporters(
+    config: &ApplicationConfig,
+    delivery: DeliveryConfig,
+    signals: OtlpSignals,
+) -> Result<(OtlpExporters, Option<Arc<PayloadCounters>>), InitError> {
+    use opentelemetry_otlp::{Protocol, WithExportConfig, WithHttpConfig};
+    if !signals.any() {
+        return Ok((OtlpExporters::default(), None));
+    }
+    let mut client = reqwest::blocking::Client::builder();
+    if let Some(timeout) = delivery.request_timeout {
+        client = client.timeout(timeout);
+    }
+    if config.bypass_proxy {
+        client = client.no_proxy();
+    }
+    let client = client.build()?;
+    let payload = Arc::new(PayloadCounters::default());
+    let http_client = |signal| PayloadClient {
+        inner: client.clone(),
+        signal,
+        max_bytes: delivery.max_request_bytes,
+        counters: Arc::clone(&payload),
+    };
+    let mut traces = opentelemetry_otlp::SpanExporter::builder()
+        .with_http()
+        .with_protocol(Protocol::HttpBinary)
+        .with_http_client(http_client(Signal::Traces));
+    let mut metrics = opentelemetry_otlp::MetricExporter::builder()
+        .with_http()
+        .with_protocol(Protocol::HttpBinary)
+        .with_http_client(http_client(Signal::Metrics));
+    let mut logs = opentelemetry_otlp::LogExporter::builder()
+        .with_http()
+        .with_protocol(Protocol::HttpBinary)
+        .with_http_client(http_client(Signal::Logs));
+    if let Some(base) = &config.endpoint {
+        traces = traces.with_endpoint(signal_endpoint(base, "traces")?);
+        metrics = metrics.with_endpoint(signal_endpoint(base, "metrics")?);
+        logs = logs.with_endpoint(signal_endpoint(base, "logs")?);
+    }
+    // Build exporters before starting any provider workers; a configuration
+    // failure cannot leave a half-created provider running in the background.
+    let trace_exporter = signals.traces.then(|| traces.build()).transpose()?;
+    let metric_exporter = signals.metrics.then(|| metrics.build()).transpose()?;
+    let log_exporter = signals.logs.then(|| logs.build()).transpose()?;
+    Ok((
+        (trace_exporter, metric_exporter, log_exporter),
+        delivery.max_request_bytes.map(|_| payload),
+    ))
 }
 
 #[cfg(feature = "otlp")]

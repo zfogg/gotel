@@ -261,6 +261,113 @@ fn exports_only_the_signals_selected_by_the_host() {
 }
 
 #[test]
+fn routes_mixed_protocols_to_their_signal_endpoints() {
+    use crate::otlp_tests::TestHttpCollector;
+    use prost::Message;
+    use std::process::Command;
+
+    // Test in a child so the SDK's environment stays isolated from other tests.
+    const CHILD: &str = "GOTEL_TEST_MIXED_TRANSPORT_CHILD";
+    if std::env::var_os(CHILD).is_some() {
+        let mut config = ApplicationConfig::new("mixed");
+        config.bypass_proxy = true;
+        let app = Application::otlp_with_transports(
+            config,
+            DeliveryConfig {
+                request_timeout: Some(Duration::from_secs(3)),
+                max_request_bytes: Some(4096),
+                ..DeliveryConfig::default()
+            },
+            OtlpTransports {
+                traces: OtlpTransport::HttpProtobuf,
+                metrics: OtlpTransport::Grpc,
+                logs: OtlpTransport::HttpProtobuf,
+            },
+        )
+        .unwrap();
+        app.operation(&opentelemetry::Context::new(), "replay", SpanKind::Internal)
+            .unwrap()
+            .finish(Outcome::Success, None);
+        app.meter_provider()
+            .meter("test")
+            .u64_counter("native.jobs")
+            .build()
+            .add(1, &[]);
+        let logger = app.logger_provider().logger("test");
+        let mut record = logger.create_log_record();
+        record.set_body("completed".into());
+        logger.emit(record);
+        app.begin_shutdown()
+            .unwrap()
+            .wait(Duration::from_secs(10))
+            .unwrap();
+        return;
+    }
+
+    let http = TestHttpCollector::start();
+    let grpc = TestCollector::start(None);
+    let mut child = Command::new(std::env::current_exe().unwrap());
+    for (name, _) in std::env::vars_os() {
+        if name.to_string_lossy().starts_with("OTEL_") {
+            child.env_remove(name);
+        }
+    }
+    let output = child
+        .args([
+            "--exact",
+            "grpc_tests::routes_mixed_protocols_to_their_signal_endpoints",
+        ])
+        .env(CHILD, "1")
+        .env("OTEL_EXPORTER_OTLP_PROTOCOL", "grpc")
+        .env(
+            "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT",
+            format!("{}/test/traces", http.endpoint),
+        )
+        .env(
+            "OTEL_EXPORTER_OTLP_LOGS_ENDPOINT",
+            format!("{}/test/logs", http.endpoint),
+        )
+        .env("OTEL_EXPORTER_OTLP_METRICS_ENDPOINT", &grpc.endpoint)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "mixed transport child failed:\n{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+    );
+
+    let http_requests = http.stop();
+    let mut http_counts = [0; 2];
+    for (path, body) in http_requests {
+        match path.as_str() {
+            "/test/traces" => {
+                http_counts[0] += 1;
+                let request = ExportTraceServiceRequest::decode(body.as_slice()).unwrap();
+                let span = &request.resource_spans[0].scope_spans[0].spans[0];
+                assert_eq!(span.name, "mixed.replay");
+            }
+            "/test/logs" => {
+                http_counts[1] += 1;
+                let request = ExportLogsServiceRequest::decode(body.as_slice()).unwrap();
+                assert_eq!(request.resource_logs[0].scope_logs[0].log_records.len(), 1);
+            }
+            _ => panic!("unexpected HTTP export to {path}"),
+        }
+    }
+    assert_eq!(http_counts, [1, 1]);
+    let mut received = grpc.stop().try_iter().collect::<Vec<_>>();
+    let Some(Received::Metric(request)) = received.pop() else {
+        panic!("expected a gRPC metrics export");
+    };
+    assert!(received.is_empty());
+    assert_eq!(
+        request.resource_metrics[0].scope_metrics[0].metrics[0].name,
+        "native.jobs"
+    );
+}
+
+#[test]
 fn stalled_trace_export_does_not_block_producers_or_other_signal_drains() {
     use opentelemetry::trace::{Span, Tracer, TracerProvider};
 
