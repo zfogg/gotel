@@ -10,7 +10,7 @@ readme = "README.md"
 
 [features]
 default = ["otlp"]
-otlp = ["dep:opentelemetry-otlp", "dep:reqwest"]
+otlp = ["dep:async-trait", "dep:opentelemetry-http", "dep:opentelemetry-otlp", "dep:opentelemetry-proto", "dep:prost", "dep:reqwest"]
 http-reqwest = ["dep:reqwest"]
 http-axum = ["dep:axum", "dep:http-body", "dep:pin-project-lite"]
 db-sqlx = ["dep:sqlx", "dep:futures-core", "dep:pin-project-lite"]
@@ -20,6 +20,10 @@ db-clickhouse = ["dep:clickhouse", "dep:serde"]
 redis = ["dep:redis"]
 
 [dependencies]
+async-trait = { version = "0.1", optional = true }
+opentelemetry-http = { version = "0.33.1", optional = true }
+opentelemetry-proto = { version = "0.33.1", default-features = false, features = ["gen-tonic-messages", "trace", "metrics", "logs"], optional = true }
+prost = { version = "0.14", optional = true }
 sequel = { git = "https://github.com/zfogg/sequel", rev = "ba6d16da053b070ff2b8252a497db1111ee179ef", version = "0.2.5" }
 opentelemetry = { version = "0.33.1", features = ["trace", "metrics", "logs"] }
 opentelemetry_sdk = { version = "0.33.1", features = ["trace", "metrics", "logs"] }

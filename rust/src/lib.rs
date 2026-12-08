@@ -11,6 +11,8 @@ mod delivery;
 mod naming;
 mod operation;
 mod outcome;
+#[cfg(feature = "otlp")]
+mod payload;
 mod sql;
 pub mod tracers;
 
@@ -21,6 +23,8 @@ pub use naming::*;
 pub use opentelemetry;
 pub use operation::*;
 pub use outcome::*;
+#[cfg(feature = "otlp")]
+pub use payload::PayloadStats;
 /// The matching native SQL API, re-exported to keep analysis types aligned.
 pub use sequel;
 pub use sql::*;

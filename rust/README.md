@@ -56,6 +56,15 @@ and export interval independently. Unset options retain SDK environment defaults
 Full queues drop incoming records so application threads can continue. Consider
 sampling and keeping records small when choosing limits.
 
+Set `DeliveryConfig::max_request_bytes` to split large uncompressed OTLP/HTTP
+protobuf requests on the export worker. Each emitted request preserves resource
+and scope metadata. Individual records that exceed the cap are skipped and
+counted by `Application::payload_stats`. A transport failure after some parts
+have succeeded stops that split export without replaying its accepted prefix.
+The SDK keeps its own upper bound on the original serialized batch. Queue
+capacity still counts records and does not bound their in-memory byte size.
+
+
 Stop telemetry producers before shutdown. `Application::begin_shutdown` starts
 a coordinator off the calling thread. Wait on its handle with your shutdown
 budget if accepted telemetry needs to reach the collector. Timing out leaves the

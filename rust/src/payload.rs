@@ -1,0 +1,463 @@
+use async_trait::async_trait;
+use opentelemetry_http::{Bytes, HttpClient, HttpError, Request, Response};
+use opentelemetry_proto::tonic::{
+    collector::{
+        logs::v1::ExportLogsServiceRequest, metrics::v1::ExportMetricsServiceRequest,
+        trace::v1::ExportTraceServiceRequest,
+    },
+    logs::v1::{ResourceLogs, ScopeLogs},
+    metrics::v1::{metric::Data, Metric, ResourceMetrics, ScopeMetrics},
+    trace::v1::{ResourceSpans, ScopeSpans},
+};
+use prost::Message;
+use std::sync::{
+    atomic::{AtomicU64, Ordering},
+    Arc,
+};
+
+/// Counts from Gotel's OTLP/HTTP byte limiter.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PayloadStats {
+    /// Requests that exceeded the threshold and entered the splitter.
+    pub split_requests: u64,
+    /// Individual records too big to send, including their resource and scope.
+    pub oversized_records: u64,
+    /// Over-limit requests whose encoding could not be split.
+    pub unsupported_requests: u64,
+    /// Split requests that stopped after at least one part reached the collector.
+    pub interrupted_requests: u64,
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct PayloadCounters {
+    split_requests: AtomicU64,
+    oversized_records: AtomicU64,
+    unsupported_requests: AtomicU64,
+    interrupted_requests: AtomicU64,
+}
+
+impl PayloadCounters {
+    pub(crate) fn snapshot(&self) -> PayloadStats {
+        PayloadStats {
+            split_requests: self.split_requests.load(Ordering::Relaxed),
+            oversized_records: self.oversized_records.load(Ordering::Relaxed),
+            unsupported_requests: self.unsupported_requests.load(Ordering::Relaxed),
+            interrupted_requests: self.interrupted_requests.load(Ordering::Relaxed),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Signal {
+    Traces,
+    Logs,
+    Metrics,
+}
+
+#[derive(Debug)]
+pub(crate) struct PayloadClient<C> {
+    pub(crate) inner: C,
+    pub(crate) signal: Signal,
+    pub(crate) max_bytes: Option<usize>,
+    pub(crate) counters: Arc<PayloadCounters>,
+}
+
+#[async_trait]
+impl<C: HttpClient> HttpClient for PayloadClient<C> {
+    async fn send_bytes(&self, request: Request<Bytes>) -> Result<Response<Bytes>, HttpError> {
+        let Some(max_bytes) = self.max_bytes else {
+            return self.inner.send_bytes(request).await;
+        };
+        if request.body().len() <= max_bytes {
+            return self.inner.send_bytes(request).await;
+        }
+        if request.headers().contains_key("content-encoding")
+            || request
+                .headers()
+                .get("content-type")
+                .is_some_and(|header| header != "application/x-protobuf")
+        {
+            self.counters
+                .unsupported_requests
+                .fetch_add(1, Ordering::Relaxed);
+            return Err("over-limit OTLP payload must be uncompressed protobuf to split".into());
+        }
+
+        match self.signal {
+            Signal::Traces => {
+                self.send_split::<ExportTraceServiceRequest>(request, max_bytes)
+                    .await
+            }
+            Signal::Logs => {
+                self.send_split::<ExportLogsServiceRequest>(request, max_bytes)
+                    .await
+            }
+            Signal::Metrics => {
+                self.send_split::<ExportMetricsServiceRequest>(request, max_bytes)
+                    .await
+            }
+        }
+    }
+}
+
+impl<C: HttpClient> PayloadClient<C> {
+    async fn send_split<T: Split + Send>(
+        &self,
+        mut request: Request<Bytes>,
+        max_bytes: usize,
+    ) -> Result<Response<Bytes>, HttpError> {
+        let original = match T::decode(std::mem::take(request.body_mut())) {
+            Ok(decoded) => decoded,
+            Err(error) => {
+                self.counters
+                    .unsupported_requests
+                    .fetch_add(1, Ordering::Relaxed);
+                return Err(error.into());
+            }
+        };
+        self.counters.split_requests.fetch_add(1, Ordering::Relaxed);
+        request.headers_mut().remove("content-length");
+        let mut pending = vec![original];
+        let mut response = None;
+        while let Some(mut batch) = pending.pop() {
+            if batch.encoded_len() > max_bytes {
+                if let Some(tail) = batch.split_off() {
+                    pending.push(tail);
+                    pending.push(batch);
+                } else {
+                    self.counters
+                        .oversized_records
+                        .fetch_add(1, Ordering::Relaxed);
+                }
+                continue;
+            }
+            let mut part = request.clone();
+            *part.body_mut() = Bytes::from(batch.encode_to_vec());
+            let sent = self.inner.send_bytes(part).await;
+            match sent {
+                Ok(received) if received.status().is_success() => {
+                    if response
+                        .as_ref()
+                        .is_none_or(|r: &Response<Bytes>| r.body().is_empty())
+                    {
+                        response = Some(received);
+                    }
+                }
+                _ if response.is_some() => {
+                    // The SDK retries from the original encoded body. Once
+                    // a prefix was accepted, retrying the same batch would
+                    // send those records again.
+                    self.counters
+                        .interrupted_requests
+                        .fetch_add(1, Ordering::Relaxed);
+                    return Ok(Response::builder().status(422).body(Bytes::new())?);
+                }
+                failure => return failure,
+            }
+        }
+        response.ok_or_else(|| "every OTLP record exceeded the request body limit".into())
+    }
+}
+
+trait Split: Message + Default {
+    fn split_off(&mut self) -> Option<Self>;
+}
+
+fn second_half<T>(items: &mut Vec<T>) -> Option<Vec<T>> {
+    (items.len() > 1).then(|| items.split_off(items.len() / 2))
+}
+
+// Divide at the resource or scope boundary when possible. When splitting within
+// a scope, repeat its metadata so collectors interpret each record identically.
+macro_rules! split_request {
+    ($request:ty, $resources:ident, $resource:ident, $scopes:ident,
+     $scope:ident, $records:ident, $split_record:expr) => {
+        impl Split for $request {
+            fn split_off(&mut self) -> Option<Self> {
+                if let Some(tail) = second_half(&mut self.$resources) {
+                    return Some(Self { $resources: tail });
+                }
+                let resource = self.$resources.first_mut()?;
+                let scopes = if let Some(tail) = second_half(&mut resource.$scopes) {
+                    tail
+                } else {
+                    let scope = resource.$scopes.first_mut()?;
+                    let records = if let Some(tail) = second_half(&mut scope.$records) {
+                        tail
+                    } else {
+                        vec![($split_record)(scope.$records.first_mut()?)?]
+                    };
+                    vec![$scope {
+                        scope: scope.scope.clone(),
+                        schema_url: scope.schema_url.clone(),
+                        $records: records,
+                    }]
+                };
+                Some(Self {
+                    $resources: vec![$resource {
+                        resource: resource.resource.clone(),
+                        schema_url: resource.schema_url.clone(),
+                        $scopes: scopes,
+                    }],
+                })
+            }
+        }
+    };
+}
+
+split_request!(
+    ExportTraceServiceRequest,
+    resource_spans,
+    ResourceSpans,
+    scope_spans,
+    ScopeSpans,
+    spans,
+    |_: &mut opentelemetry_proto::tonic::trace::v1::Span| None
+);
+split_request!(
+    ExportLogsServiceRequest,
+    resource_logs,
+    ResourceLogs,
+    scope_logs,
+    ScopeLogs,
+    log_records,
+    |_: &mut opentelemetry_proto::tonic::logs::v1::LogRecord| None
+);
+split_request!(
+    ExportMetricsServiceRequest,
+    resource_metrics,
+    ResourceMetrics,
+    scope_metrics,
+    ScopeMetrics,
+    metrics,
+    split_metric
+);
+
+fn split_metric(metric: &mut Metric) -> Option<Metric> {
+    macro_rules! split_points {
+        ($series:expr, $variant:ident) => {{
+            let tail = second_half(&mut $series.data_points)?;
+            // Keep aggregation settings with the moved data points.
+            let points = std::mem::take(&mut $series.data_points);
+            let mut other = $series.clone();
+            $series.data_points = points;
+            other.data_points = tail;
+            Data::$variant(other)
+        }};
+    }
+
+    let data = match metric.data.as_mut()? {
+        Data::Gauge(series) => split_points!(series, Gauge),
+        Data::Sum(series) => split_points!(series, Sum),
+        Data::Histogram(series) => split_points!(series, Histogram),
+        Data::ExponentialHistogram(series) => split_points!(series, ExponentialHistogram),
+        Data::Summary(series) => split_points!(series, Summary),
+    };
+    Some(Metric {
+        name: metric.name.clone(),
+        description: metric.description.clone(),
+        unit: metric.unit.clone(),
+        metadata: metric.metadata.clone(),
+        data: Some(data),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use opentelemetry_proto::tonic::{
+        common::v1::{any_value::Value, AnyValue, InstrumentationScope},
+        logs::v1::LogRecord,
+        metrics::v1::{AggregationTemporality, NumberDataPoint, Sum},
+        resource::v1::Resource,
+    };
+    use std::sync::Mutex;
+
+    #[derive(Debug, Default)]
+    struct RecordingClient {
+        requests: Mutex<Vec<Request<Bytes>>>,
+        fail_part: Option<usize>,
+    }
+
+    #[async_trait]
+    impl HttpClient for RecordingClient {
+        async fn send_bytes(&self, request: Request<Bytes>) -> Result<Response<Bytes>, HttpError> {
+            let mut requests = self.requests.lock().unwrap();
+            requests.push(request);
+            let status = if self.fail_part == Some(requests.len()) {
+                503
+            } else {
+                200
+            };
+            // A successful response body must not stop the splitter.
+            Ok(Response::builder()
+                .status(status)
+                .body(Bytes::from_static(b"ok"))?)
+        }
+    }
+
+    fn log_request(sizes: &[usize]) -> ExportLogsServiceRequest {
+        ExportLogsServiceRequest {
+            resource_logs: vec![ResourceLogs {
+                resource: Some(Resource {
+                    dropped_attributes_count: 2,
+                    ..Resource::default()
+                }),
+                schema_url: "resource-schema".into(),
+                scope_logs: vec![ScopeLogs {
+                    scope: Some(InstrumentationScope {
+                        name: "test".into(),
+                        ..InstrumentationScope::default()
+                    }),
+                    schema_url: "scope-schema".into(),
+                    log_records: sizes
+                        .iter()
+                        .enumerate()
+                        .map(|(id, size)| LogRecord {
+                            time_unix_nano: id as u64 + 1,
+                            body: Some(AnyValue {
+                                value: Some(Value::StringValue("x".repeat(*size))),
+                            }),
+                            ..LogRecord::default()
+                        })
+                        .collect(),
+                }],
+            }],
+        }
+    }
+
+    fn request(payload: ExportLogsServiceRequest) -> Request<Bytes> {
+        Request::builder()
+            .method("POST")
+            .uri("http://localhost:4318/prefix/events")
+            .header("content-type", "application/x-protobuf")
+            .header("content-length", payload.encoded_len())
+            .header("x-test", "preserved")
+            .body(payload.encode_to_vec().into())
+            .unwrap()
+    }
+
+    fn client(max_bytes: usize, fail_part: Option<usize>) -> PayloadClient<RecordingClient> {
+        PayloadClient {
+            inner: RecordingClient {
+                requests: Mutex::default(),
+                fail_part,
+            },
+            signal: Signal::Logs,
+            max_bytes: Some(max_bytes),
+            counters: Arc::new(PayloadCounters::default()),
+        }
+    }
+
+    #[test]
+    fn splits_to_byte_limit_without_losing_small_records_or_metadata() {
+        let max_bytes = log_request(&[160]).encoded_len();
+        let client = client(max_bytes, None);
+        let original = log_request(&[140, 8024, 160, 60]);
+        let response =
+            futures::executor::block_on(client.send_bytes(request(original.clone()))).unwrap();
+        assert!(response.status().is_success());
+
+        let requests = client.inner.requests.lock().unwrap();
+        let mut records = Vec::new();
+        for request in requests.iter() {
+            assert!(request.body().len() <= max_bytes);
+            assert!(!request.headers().contains_key("content-length"));
+            assert_eq!(request.headers()["x-test"], "preserved");
+            assert_eq!(request.uri().path(), "/prefix/events");
+            let batch = ExportLogsServiceRequest::decode(request.body().clone()).unwrap();
+            let resource = &batch.resource_logs[0];
+            assert_eq!(resource.resource, original.resource_logs[0].resource);
+            assert_eq!(resource.schema_url, "resource-schema");
+            let scope = &resource.scope_logs[0];
+            assert_eq!(scope.scope, original.resource_logs[0].scope_logs[0].scope);
+            assert_eq!(scope.schema_url, "scope-schema");
+            records.extend(scope.log_records.iter().map(|record| record.time_unix_nano));
+        }
+        assert_eq!(records, [1, 3, 4]);
+        assert_eq!(
+            client.counters.snapshot(),
+            PayloadStats {
+                split_requests: 1,
+                oversized_records: 1,
+                ..PayloadStats::default()
+            }
+        );
+    }
+
+    #[test]
+    fn only_retries_before_any_part_reaches_the_collector() {
+        let source = log_request(&[160, 160, 160]);
+        let max_bytes = log_request(&[160]).encoded_len();
+        let first_fails = client(max_bytes, Some(1));
+        let response =
+            futures::executor::block_on(first_fails.send_bytes(request(source.clone()))).unwrap();
+        assert_eq!(response.status(), 503);
+        assert_eq!(first_fails.inner.requests.lock().unwrap().len(), 1);
+        assert_eq!(first_fails.counters.snapshot().interrupted_requests, 0);
+
+        let second_fails = client(max_bytes, Some(2));
+        let response =
+            futures::executor::block_on(second_fails.send_bytes(request(source))).unwrap();
+        assert_eq!(response.status(), 422);
+        assert_eq!(second_fails.inner.requests.lock().unwrap().len(), 2);
+        assert_eq!(second_fails.counters.snapshot().interrupted_requests, 1);
+    }
+
+    #[test]
+    fn leaves_small_payloads_untouched_and_rejects_oversized_compressed_payloads() {
+        let small = log_request(&[160]);
+        let size = small.encoded_len();
+        let client = client(size, None);
+        let original = request(small);
+        let result = futures::executor::block_on(client.send_bytes(original.clone())).unwrap();
+        assert!(result.status().is_success());
+        let mut large = request(log_request(&[size * 8]));
+        large
+            .headers_mut()
+            .insert("content-encoding", "gzip".parse().unwrap());
+        assert!(futures::executor::block_on(client.send_bytes(large)).is_err());
+        assert_eq!(
+            client.inner.requests.lock().unwrap()[0].body(),
+            original.body()
+        );
+        assert_eq!(client.counters.snapshot().unsupported_requests, 1);
+    }
+
+    #[test]
+    fn splitting_metric_points_preserves_temporality_and_order() {
+        let mut metric = Metric {
+            name: "completed".into(),
+            data: Some(Data::Sum(Sum {
+                aggregation_temporality: AggregationTemporality::Delta as i32,
+                is_monotonic: true,
+                data_points: (1..=3)
+                    .map(|time_unix_nano| NumberDataPoint {
+                        time_unix_nano,
+                        ..NumberDataPoint::default()
+                    })
+                    .collect(),
+            })),
+            ..Metric::default()
+        };
+        let split = split_metric(&mut metric).unwrap();
+        assert_eq!(split.name, metric.name);
+        for (metric, expected_times) in [(metric, &[1][..]), (split, &[2, 3][..])] {
+            let Some(Data::Sum(sum)) = metric.data else {
+                panic!("sum aggregation changed")
+            };
+            assert_eq!(
+                sum.aggregation_temporality,
+                AggregationTemporality::Delta as i32
+            );
+            assert!(sum.is_monotonic);
+            assert_eq!(
+                sum.data_points
+                    .iter()
+                    .map(|point| point.time_unix_nano)
+                    .collect::<Vec<_>>(),
+                expected_times
+            );
+        }
+    }
+}

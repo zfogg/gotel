@@ -86,6 +86,7 @@ fn exports_all_signals_to_prefixed_endpoint() {
             logs: Some(batch),
             metric_interval: Some(Duration::from_secs(60)),
             request_timeout: Some(Duration::from_secs(5)),
+            max_request_bytes: Some(1024 * 1024),
         },
     )
     .unwrap();
@@ -110,6 +111,38 @@ fn exports_all_signals_to_prefixed_endpoint() {
         logger.emit(record);
     }
     app.begin_shutdown()
+        .unwrap()
+        .wait(Duration::from_secs(10))
+        .unwrap();
+    let mut config = ApplicationConfig::new("split-test");
+    config.endpoint = Some(format!("http://{address}/split"));
+    config.bypass_proxy = true;
+    let split = Application::otlp_with_delivery(
+        config,
+        DeliveryConfig {
+            logs: Some(BatchDelivery {
+                queue_records: 16,
+                batch_records: 8,
+                interval: Duration::from_secs(60),
+            }),
+            max_request_bytes: Some(512),
+            ..DeliveryConfig::default()
+        },
+    )
+    .unwrap();
+    let logs = split.logger_provider().logger("test");
+    for ordinal in 1..=4 {
+        let mut record = logs.create_log_record();
+        record.set_body("a".repeat(175).into());
+        record.set_timestamp(std::time::UNIX_EPOCH + Duration::from_secs(ordinal));
+        logs.emit(record);
+    }
+    split.force_flush().unwrap();
+    let stats = split.payload_stats().unwrap();
+    assert_eq!(stats.split_requests, 1);
+    assert_eq!(stats.oversized_records, 0);
+    split
+        .begin_shutdown()
         .unwrap()
         .wait(Duration::from_secs(10))
         .unwrap();
@@ -153,6 +186,26 @@ fn exports_all_signals_to_prefixed_endpoint() {
         })
         .collect::<Vec<_>>();
     assert_eq!(batches, [1, 1]);
+    let split_requests = requests.iter().filter(|(path, _)| path == "/split/v1/logs");
+    let mut split_times = Vec::new();
+    for (_, body) in split_requests {
+        assert!(body.len() <= 512);
+        let logs = ExportLogsServiceRequest::decode(body.as_slice()).unwrap();
+        for resource in logs.resource_logs {
+            for scope in resource.scope_logs {
+                split_times.extend(
+                    scope
+                        .log_records
+                        .into_iter()
+                        .map(|record| record.time_unix_nano),
+                );
+            }
+        }
+    }
+    assert_eq!(
+        split_times,
+        [1_000_000_000, 2_000_000_000, 3_000_000_000, 4_000_000_000]
+    );
 }
 
 #[test]

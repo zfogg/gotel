@@ -1003,6 +1003,7 @@ dependencies = [
 name = "gotel"
 version = "0.14.4"
 dependencies = [
+ "async-trait",
  "axum",
  "clickhouse",
  "duckdb",
@@ -1010,6 +1011,7 @@ dependencies = [
  "futures-core",
  "http-body",
  "opentelemetry",
+ "opentelemetry-http",
  "opentelemetry-otlp",
  "opentelemetry-proto",
  "opentelemetry_sdk",

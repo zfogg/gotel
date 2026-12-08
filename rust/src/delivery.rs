@@ -61,11 +61,18 @@ pub struct DeliveryConfig {
     pub metric_interval: Option<Duration>,
     /// Timeout for a single request on the blocking HTTP transport.
     pub request_timeout: Option<Duration>,
+    /// Maximum encoded bytes per uncompressed OTLP/HTTP protobuf request.
+    /// Oversized batches split at record boundaries. A record that cannot fit
+    /// by itself is counted and skipped.
+    pub max_request_bytes: Option<usize>,
 }
 
 #[cfg(feature = "otlp")]
 impl DeliveryConfig {
     pub(crate) fn validate(self) -> Result<(), crate::InitError> {
+        if self.max_request_bytes == Some(0) {
+            return Err("OpenTelemetry request byte limit must be positive".into());
+        }
         for (signal, settings) in [("trace", self.traces), ("log", self.logs)] {
             if let Some(batch) = settings {
                 if batch.batch_records == 0

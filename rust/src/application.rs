@@ -1,5 +1,8 @@
 #[cfg(feature = "otlp")]
-use crate::DeliveryConfig;
+use crate::{
+    payload::{PayloadClient, PayloadCounters, Signal},
+    DeliveryConfig, PayloadStats,
+};
 use crate::{Namer, NamingError, Operation, Shutdown};
 #[cfg(feature = "otlp")]
 use opentelemetry::KeyValue;
@@ -15,6 +18,8 @@ use opentelemetry_sdk::{
 use opentelemetry_sdk::{
     logs::SdkLoggerProvider, metrics::SdkMeterProvider, trace::SdkTracerProvider,
 };
+#[cfg(feature = "otlp")]
+use std::sync::Arc;
 
 /// Owned SDK providers. Cloning provider handles is safe; shutdown is explicit.
 /// Construction never replaces OpenTelemetry's global providers or propagator.
@@ -23,6 +28,8 @@ pub struct Application {
     meter: SdkMeterProvider,
     logger: SdkLoggerProvider,
     names: Namer,
+    #[cfg(feature = "otlp")]
+    payload: Option<Arc<PayloadCounters>>,
 }
 impl Application {
     /// Wrap application-supplied providers, including test/in-memory exporters.
@@ -37,6 +44,8 @@ impl Application {
             meter,
             logger,
             names: Namer::new(name)?,
+            #[cfg(feature = "otlp")]
+            payload: None,
         })
     }
     /// Access this application's tracer provider.
@@ -180,15 +189,22 @@ impl Application {
             ])
             .with_attributes(config.resources)
             .build();
+        let payload = Arc::new(PayloadCounters::default());
+        let http_client = |signal| PayloadClient {
+            inner: client.clone(),
+            signal,
+            max_bytes: delivery.max_request_bytes,
+            counters: Arc::clone(&payload),
+        };
         let mut traces = opentelemetry_otlp::SpanExporter::builder()
             .with_http()
-            .with_http_client(client.clone());
+            .with_http_client(http_client(Signal::Traces));
         let mut metrics = opentelemetry_otlp::MetricExporter::builder()
             .with_http()
-            .with_http_client(client.clone());
+            .with_http_client(http_client(Signal::Metrics));
         let mut logs = opentelemetry_otlp::LogExporter::builder()
             .with_http()
-            .with_http_client(client);
+            .with_http_client(http_client(Signal::Logs));
         if let Some(base) = config.endpoint {
             traces = traces.with_endpoint(signal_endpoint(&base, "traces")?);
             metrics = metrics.with_endpoint(signal_endpoint(&base, "metrics")?);
@@ -240,7 +256,13 @@ impl Application {
             meter,
             logger,
             names,
+            payload: delivery.max_request_bytes.map(|_| payload),
         })
+    }
+
+    /// Check the payload limiter without emitting telemetry itself.
+    pub fn payload_stats(&self) -> Option<PayloadStats> {
+        self.payload.as_ref().map(|counters| counters.snapshot())
     }
 }
 
