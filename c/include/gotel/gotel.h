@@ -342,7 +342,7 @@ typedef struct gotel_sqlite gotel_sqlite_t;
 
 typedef struct {
   const char *namespace_name;
-  sequel_options_t sql;
+  sequel_metadata_options_t sql;
   /** Optional unified-analysis policy, copied during attach. NULL preserves
    * legacy text/format policy and omits maps/bind descriptors. Non-NULL enables
    * caller-selected budgets, maps, descriptors and cancellation. SQLite dialect

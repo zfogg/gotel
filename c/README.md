@@ -222,7 +222,7 @@ DuckDB, SQLite, and MySQL quoting/placeholder rules. Its scanner removes comment
 and replaces string/blob/numeric/boolean/null literals and bind placeholders.
 It never uses expanded SQL or reads bind values. Malformed quoting fails closed.
 
-`sequel_inspect` returns distinct fields: `text` is the sanitized SQL template,
+`sequel_metadata` returns distinct fields: `text` is the sanitized SQL template,
 `summary` is a structural skeleton of CTEs, sources, aliases, joins, nested
 queries, clauses and row bounds, `operation` is the first SQL verb, and
 `statement_count` counts nonempty top-level statements in the call. Text

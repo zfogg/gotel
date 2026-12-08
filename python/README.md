@@ -145,7 +145,7 @@ and request hooks. Remove existing instrumentation before installing gotel.
 from gotel import sqltrace
 import sequel
 
-query = sequel.inspect(
+query = sequel.metadata(
     "SELECT * FROM builds FINAL PREWHERE project_id={project:UInt64}",
     dialect=sequel.Dialect.CLICKHOUSE,
 )
