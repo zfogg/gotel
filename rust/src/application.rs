@@ -19,7 +19,7 @@ use opentelemetry_sdk::{
 use opentelemetry_sdk::{
     logs::{BatchLogProcessor, LogExporter},
     metrics::{exporter::PushMetricExporter, PeriodicReader},
-    trace::{BatchSpanProcessor, SpanExporter},
+    trace::{BatchSpanProcessor, Sampler, SpanExporter},
     Resource,
 };
 #[cfg(feature = "otlp")]
@@ -130,6 +130,29 @@ impl Application {
     }
 }
 
+/// Signals for which Gotel starts exporter workers.
+#[cfg(feature = "otlp")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OtlpSignals {
+    /// Export completed spans.
+    pub traces: bool,
+    /// Collect and export metrics.
+    pub metrics: bool,
+    /// Export log records.
+    pub logs: bool,
+}
+
+#[cfg(feature = "otlp")]
+impl Default for OtlpSignals {
+    fn default() -> Self {
+        Self {
+            traces: true,
+            metrics: true,
+            logs: true,
+        }
+    }
+}
+
 /// OTLP configuration. Exporters also honor the standard OTEL environment.
 #[cfg(feature = "otlp")]
 pub struct ApplicationConfig {
@@ -143,6 +166,8 @@ pub struct ApplicationConfig {
     /// Bypass environment proxies for HTTP, useful for a localhost collector.
     /// The gRPC transport makes a direct connection.
     pub bypass_proxy: bool,
+    /// Signals enabled by the host. All three are enabled by default.
+    pub signals: OtlpSignals,
 }
 #[cfg(feature = "otlp")]
 impl ApplicationConfig {
@@ -153,6 +178,7 @@ impl ApplicationConfig {
             endpoint: None,
             resources: Vec::new(),
             bypass_proxy: false,
+            signals: OtlpSignals::default(),
         }
     }
 }
@@ -211,9 +237,13 @@ impl Application {
         }
         // Build exporters before starting any provider workers; a configuration
         // failure cannot leave a half-created provider running in the background.
-        let trace_exporter = traces.build()?;
-        let metric_exporter = metrics.build()?;
-        let log_exporter = logs.build()?;
+        let trace_exporter = config.signals.traces.then(|| traces.build()).transpose()?;
+        let metric_exporter = config
+            .signals
+            .metrics
+            .then(|| metrics.build())
+            .transpose()?;
+        let log_exporter = config.signals.logs.then(|| logs.build()).transpose()?;
         Ok(Self::with_otlp_exporters(
             names,
             resource,
@@ -229,51 +259,54 @@ impl Application {
         delivery: DeliveryConfig,
         payload: Option<Arc<PayloadCounters>>,
         (trace_exporter, metric_exporter, log_exporter): (
-            impl SpanExporter + 'static,
-            impl PushMetricExporter,
-            impl LogExporter + 'static,
+            Option<impl SpanExporter + 'static>,
+            Option<impl PushMetricExporter>,
+            Option<impl LogExporter + 'static>,
         ),
     ) -> Self {
-        let mut trace_processor = BatchSpanProcessor::builder(trace_exporter);
-        if let Some(batch) = delivery.traces {
-            trace_processor = trace_processor.with_batch_config(
-                opentelemetry_sdk::trace::BatchConfigBuilder::default()
-                    .with_max_queue_size(batch.queue_records)
-                    .with_max_export_batch_size(batch.batch_records)
-                    .with_scheduled_delay(batch.interval)
-                    .build(),
-            );
+        let mut tracer = SdkTracerProvider::builder().with_resource(resource.clone());
+        let mut meter = SdkMeterProvider::builder().with_resource(resource.clone());
+        let mut logger = SdkLoggerProvider::builder().with_resource(resource);
+
+        if let Some(exporter) = trace_exporter {
+            let mut processor = BatchSpanProcessor::builder(exporter);
+            if let Some(batch) = delivery.traces {
+                processor = processor.with_batch_config(
+                    opentelemetry_sdk::trace::BatchConfigBuilder::default()
+                        .with_max_queue_size(batch.queue_records)
+                        .with_max_export_batch_size(batch.batch_records)
+                        .with_scheduled_delay(batch.interval)
+                        .build(),
+                );
+            }
+            tracer = tracer.with_span_processor(processor.build());
+        } else {
+            tracer = tracer.with_sampler(Sampler::AlwaysOff);
         }
-        let mut metric_reader = PeriodicReader::builder(metric_exporter);
-        if let Some(interval) = delivery.metric_interval {
-            metric_reader = metric_reader.with_interval(interval);
+        if let Some(exporter) = metric_exporter {
+            let mut reader = PeriodicReader::builder(exporter);
+            if let Some(interval) = delivery.metric_interval {
+                reader = reader.with_interval(interval);
+            }
+            meter = meter.with_reader(reader.build());
         }
-        let mut log_processor = BatchLogProcessor::builder(log_exporter);
-        if let Some(batch) = delivery.logs {
-            log_processor = log_processor.with_batch_config(
-                opentelemetry_sdk::logs::BatchConfigBuilder::default()
-                    .with_max_queue_size(batch.queue_records)
-                    .with_max_export_batch_size(batch.batch_records)
-                    .with_scheduled_delay(batch.interval)
-                    .build(),
-            );
+        if let Some(exporter) = log_exporter {
+            let mut processor = BatchLogProcessor::builder(exporter);
+            if let Some(batch) = delivery.logs {
+                processor = processor.with_batch_config(
+                    opentelemetry_sdk::logs::BatchConfigBuilder::default()
+                        .with_max_queue_size(batch.queue_records)
+                        .with_max_export_batch_size(batch.batch_records)
+                        .with_scheduled_delay(batch.interval)
+                        .build(),
+                );
+            }
+            logger = logger.with_log_processor(processor.build());
         }
-        let tracer = SdkTracerProvider::builder()
-            .with_resource(resource.clone())
-            .with_span_processor(trace_processor.build())
-            .build();
-        let meter = SdkMeterProvider::builder()
-            .with_resource(resource.clone())
-            .with_reader(metric_reader.build())
-            .build();
-        let logger = SdkLoggerProvider::builder()
-            .with_resource(resource)
-            .with_log_processor(log_processor.build())
-            .build();
         Self {
-            tracer,
-            meter,
-            logger,
+            tracer: tracer.build(),
+            meter: meter.build(),
+            logger: logger.build(),
             names,
             payload,
         }

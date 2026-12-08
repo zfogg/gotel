@@ -215,6 +215,52 @@ fn sends_all_signals_and_preserves_remote_parent_without_a_host_runtime() {
 }
 
 #[test]
+fn exports_only_the_signals_selected_by_the_host() {
+    let collector = TestCollector::start(None);
+    for (traces, metrics, logs) in [
+        (true, false, false),
+        (false, true, true),
+        (false, false, false),
+    ] {
+        let mut config = ApplicationConfig::new("selected-signals");
+        config.endpoint = Some(collector.endpoint.clone());
+        config.signals = OtlpSignals {
+            traces,
+            metrics,
+            logs,
+        };
+        let app = Application::otlp_grpc(config, DeliveryConfig::default()).unwrap();
+        app.operation(&opentelemetry::Context::new(), "replay", SpanKind::Internal)
+            .unwrap()
+            .finish(Outcome::Success, None);
+        app.meter_provider()
+            .meter("test")
+            .u64_counter("native.jobs")
+            .build()
+            .add(1, &[]);
+        let logger = app.logger_provider().logger("test");
+        let mut record = logger.create_log_record();
+        record.set_body("replay completed".into());
+        logger.emit(record);
+        app.shutdown().unwrap();
+
+        let mut sent = [0; 3];
+        for event in collector.received.try_iter() {
+            sent[match event {
+                Received::Trace(_) => 0,
+                Received::Metric(_) => 1,
+                Received::Log(_) => 2,
+            }] += 1;
+        }
+        assert_eq!(
+            sent,
+            [usize::from(traces), usize::from(metrics), usize::from(logs)]
+        );
+    }
+    collector.stop();
+}
+
+#[test]
 fn stalled_trace_export_does_not_block_producers_or_other_signal_drains() {
     use opentelemetry::trace::{Span, Tracer, TracerProvider};
 

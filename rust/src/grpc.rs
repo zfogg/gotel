@@ -49,7 +49,15 @@ impl Application {
                 metrics = metrics.with_timeout(timeout);
                 logs = logs.with_timeout(timeout);
             }
-            (traces.build()?, metrics.build()?, logs.build()?)
+            (
+                config.signals.traces.then(|| traces.build()).transpose()?,
+                config
+                    .signals
+                    .metrics
+                    .then(|| metrics.build())
+                    .transpose()?,
+                config.signals.logs.then(|| logs.build()).transpose()?,
+            )
         };
         Ok(Self::with_otlp_exporters(
             names,
@@ -57,9 +65,9 @@ impl Application {
             delivery,
             None,
             (
-                GrpcExporter::new(traces, Arc::clone(&runtime)),
-                GrpcExporter::new(metrics, Arc::clone(&runtime)),
-                GrpcExporter::new(logs, runtime),
+                traces.map(|exporter| GrpcExporter::new(exporter, Arc::clone(&runtime))),
+                metrics.map(|exporter| GrpcExporter::new(exporter, Arc::clone(&runtime))),
+                logs.map(|exporter| GrpcExporter::new(exporter, runtime)),
             ),
         ))
     }

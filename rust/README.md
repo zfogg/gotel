@@ -57,7 +57,9 @@ For an embedded host that resolves telemetry settings once, use `Application::ot
 with a `DeliveryConfig`. Set trace and log queue capacity, record count per export,
 and export interval independently. Unset options retain SDK environment defaults.
 Full queues drop incoming records so application threads can continue. Consider
-sampling and keeping records small when choosing limits.
+sampling and keeping records small when choosing limits. Hosts that configure
+signals independently can set ApplicationConfig::signals so disabled signals
+start no exporter workers. Enabled signals continue to export independently.
 
 Set `DeliveryConfig::max_request_bytes` to split large uncompressed OTLP/HTTP
 protobuf requests on the export worker. Each emitted request preserves resource

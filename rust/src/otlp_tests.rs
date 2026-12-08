@@ -128,6 +128,11 @@ fn exports_all_signals_to_prefixed_endpoint() {
     let mut config = ApplicationConfig::new("split-test");
     config.endpoint = Some(format!("http://{address}/split"));
     config.bypass_proxy = true;
+    config.signals = OtlpSignals {
+        traces: false,
+        metrics: false,
+        logs: true,
+    };
     let split = Application::otlp_with_delivery(
         config,
         DeliveryConfig {
@@ -141,6 +146,20 @@ fn exports_all_signals_to_prefixed_endpoint() {
         },
     )
     .unwrap();
+    split
+        .operation(
+            &Context::new(),
+            "disabled",
+            opentelemetry::trace::SpanKind::Internal,
+        )
+        .unwrap()
+        .finish(Outcome::Success, None);
+    split
+        .meter_provider()
+        .meter("test")
+        .u64_counter("disabled")
+        .build()
+        .add(1, &[]);
     let logs = split.logger_provider().logger("test");
     for ordinal in 1..=4 {
         let mut record = logs.create_log_record();
@@ -160,6 +179,9 @@ fn exports_all_signals_to_prefixed_endpoint() {
     done.store(true, Ordering::Relaxed);
     collector.join().unwrap();
     let requests = received.lock().unwrap();
+    assert!(!requests
+        .iter()
+        .any(|(path, _)| { path == "/split/v1/traces" || path == "/split/v1/metrics" }));
     let body = |signal: &str| {
         requests
             .iter()
