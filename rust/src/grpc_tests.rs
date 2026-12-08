@@ -285,14 +285,26 @@ fn routes_mixed_protocols_to_their_signal_endpoints() {
             },
         )
         .unwrap();
-        app.operation(&opentelemetry::Context::new(), "replay", SpanKind::Internal)
-            .unwrap()
-            .finish(Outcome::Success, None);
-        app.meter_provider()
-            .meter("test")
-            .u64_counter("native.jobs")
-            .build()
-            .add(1, &[]);
+        let meter = app.meter_provider().meter("test");
+        let metrics = OperationMetrics::new(&meter, "native.jobs", "native.duration");
+        let parent = opentelemetry::Context::new();
+        let operation = || {
+            app.operation(&parent, "replay", SpanKind::Internal)
+                .unwrap()
+                .with_metrics(
+                    &metrics,
+                    vec![opentelemetry::KeyValue::new("operation.name", "replay")],
+                )
+        };
+        operation().finish(Outcome::Success, None);
+        drop(operation());
+        thread::scope(|scope| {
+            let worker = scope.spawn(|| {
+                let _operation = operation();
+                panic!("test producer unwind");
+            });
+            assert!(worker.join().is_err());
+        });
         let logger = app.logger_provider().logger("test");
         let mut record = logger.create_log_record();
         record.set_body("completed".into());
@@ -361,9 +373,52 @@ fn routes_mixed_protocols_to_their_signal_endpoints() {
         panic!("expected a gRPC metrics export");
     };
     assert!(received.is_empty());
+    use opentelemetry_proto::tonic::common::v1::any_value::Value;
+    use opentelemetry_proto::tonic::metrics::v1::metric::Data;
+    let metrics = &request.resource_metrics[0].scope_metrics[0].metrics;
+    let sum = metrics
+        .iter()
+        .find(|metric| metric.name == "native.jobs")
+        .unwrap();
+    let Some(Data::Sum(sum)) = &sum.data else {
+        panic!("expected a sum for recorded operations");
+    };
+    let mut outcomes = Vec::new();
+    for point in &sum.data_points {
+        assert_eq!(
+            point.value,
+            Some(opentelemetry_proto::tonic::metrics::v1::number_data_point::Value::AsInt(1))
+        );
+        let attributes = point
+            .attributes
+            .iter()
+            .filter_map(
+                |attribute| match attribute.value.as_ref()?.value.as_ref()? {
+                    Value::StringValue(value) => Some((attribute.key.as_str(), value.as_str())),
+                    _ => None,
+                },
+            )
+            .collect::<std::collections::BTreeMap<_, _>>();
+        assert_eq!(attributes.get("operation.name"), Some(&"replay"));
+        outcomes.push(*attributes.get("operation.outcome").unwrap());
+    }
+    outcomes.sort_unstable();
+    assert_eq!(outcomes, ["cancelled", "error", "success"]);
+    let duration = metrics
+        .iter()
+        .find(|metric| metric.name == "native.duration")
+        .unwrap();
+    assert_eq!(duration.unit, "s");
+    let Some(Data::Histogram(duration)) = &duration.data else {
+        panic!("expected a duration histogram");
+    };
     assert_eq!(
-        request.resource_metrics[0].scope_metrics[0].metrics[0].name,
-        "native.jobs"
+        duration
+            .data_points
+            .iter()
+            .map(|point| point.count)
+            .sum::<u64>(),
+        3
     );
 }
 
