@@ -19,7 +19,13 @@ use opentelemetry_proto::tonic::collector::{
         ExportTraceServiceRequest, ExportTraceServiceResponse,
     },
 };
-use std::{net::TcpListener, sync::mpsc, thread, time::Duration};
+use std::{
+    net::TcpListener,
+    sync::{mpsc, Arc, Mutex},
+    thread,
+    time::Duration,
+};
+use tokio::sync::oneshot;
 use tonic::{transport::Server, Request, Response, Status};
 
 enum Received {
@@ -29,7 +35,10 @@ enum Received {
 }
 
 #[derive(Clone)]
-struct Collector(mpsc::Sender<Received>);
+struct Collector {
+    recorded: mpsc::Sender<Received>,
+    resume_traces: Arc<Mutex<Option<oneshot::Receiver<()>>>>,
+}
 
 #[tonic::async_trait]
 impl TraceService for Collector {
@@ -37,7 +46,13 @@ impl TraceService for Collector {
         &self,
         request: Request<ExportTraceServiceRequest>,
     ) -> Result<Response<ExportTraceServiceResponse>, Status> {
-        self.0.send(Received::Trace(request.into_inner())).unwrap();
+        self.recorded
+            .send(Received::Trace(request.into_inner()))
+            .map_err(|_| Status::cancelled("test receiver closed"))?;
+        let resume = self.resume_traces.lock().unwrap().take();
+        if let Some(resume) = resume {
+            let _ = resume.await;
+        }
         Ok(Response::new(ExportTraceServiceResponse::default()))
     }
 }
@@ -48,7 +63,9 @@ impl LogsService for Collector {
         &self,
         request: Request<ExportLogsServiceRequest>,
     ) -> Result<Response<ExportLogsServiceResponse>, Status> {
-        self.0.send(Received::Log(request.into_inner())).unwrap();
+        self.recorded
+            .send(Received::Log(request.into_inner()))
+            .map_err(|_| Status::cancelled("test receiver closed"))?;
         Ok(Response::new(ExportLogsServiceResponse::default()))
     }
 }
@@ -59,43 +76,73 @@ impl MetricsService for Collector {
         &self,
         request: Request<ExportMetricsServiceRequest>,
     ) -> Result<Response<ExportMetricsServiceResponse>, Status> {
-        self.0.send(Received::Metric(request.into_inner())).unwrap();
+        self.recorded
+            .send(Received::Metric(request.into_inner()))
+            .map_err(|_| Status::cancelled("test receiver closed"))?;
         Ok(Response::new(ExportMetricsServiceResponse::default()))
+    }
+}
+
+struct TestCollector {
+    endpoint: String,
+    received: mpsc::Receiver<Received>,
+    shutdown: oneshot::Sender<()>,
+    worker: thread::JoinHandle<()>,
+}
+
+impl TestCollector {
+    fn start(resume_traces: Option<oneshot::Receiver<()>>) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let (recorded, received) = mpsc::channel();
+        let (shutdown, stop) = oneshot::channel::<()>();
+        let collector = thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            runtime.block_on(async move {
+                let socket = tokio::net::TcpListener::from_std(listener).unwrap();
+                let collector = Collector {
+                    recorded,
+                    resume_traces: Arc::new(Mutex::new(resume_traces)),
+                };
+                Server::builder()
+                    .add_service(TraceServiceServer::new(collector.clone()))
+                    .add_service(LogsServiceServer::new(collector.clone()))
+                    .add_service(MetricsServiceServer::new(collector))
+                    .serve_with_incoming_shutdown(
+                        tokio_stream::wrappers::TcpListenerStream::new(socket),
+                        async {
+                            let _ = stop.await;
+                        },
+                    )
+                    .await
+                    .unwrap();
+            });
+        });
+
+        Self {
+            endpoint: format!("http://{address}"),
+            received,
+            shutdown,
+            worker: collector,
+        }
+    }
+
+    fn stop(self) -> mpsc::Receiver<Received> {
+        self.shutdown.send(()).unwrap();
+        self.worker.join().unwrap();
+        self.received
     }
 }
 
 #[test]
 fn sends_all_signals_and_preserves_remote_parent_without_a_host_runtime() {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let address = listener.local_addr().unwrap();
-    listener.set_nonblocking(true).unwrap();
-    let (recorded, received) = mpsc::channel();
-    let (shutdown, stop) = tokio::sync::oneshot::channel::<()>();
-    let collector = thread::spawn(move || {
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-        runtime.block_on(async move {
-            let socket = tokio::net::TcpListener::from_std(listener).unwrap();
-            let collector = Collector(recorded);
-            Server::builder()
-                .add_service(TraceServiceServer::new(collector.clone()))
-                .add_service(LogsServiceServer::new(collector.clone()))
-                .add_service(MetricsServiceServer::new(collector))
-                .serve_with_incoming_shutdown(
-                    tokio_stream::wrappers::TcpListenerStream::new(socket),
-                    async {
-                        let _ = stop.await;
-                    },
-                )
-                .await
-                .unwrap();
-        });
-    });
-
+    let collector = TestCollector::start(None);
     let mut config = ApplicationConfig::new("embedded-host");
-    config.endpoint = Some(format!("http://{address}"));
+    config.endpoint = Some(collector.endpoint.clone());
     let app = Application::otlp_grpc(
         config,
         DeliveryConfig {
@@ -131,10 +178,8 @@ fn sends_all_signals_and_preserves_remote_parent_without_a_host_runtime() {
         .unwrap()
         .wait(Duration::from_secs(10))
         .unwrap();
-    shutdown.send(()).unwrap();
-    collector.join().unwrap();
     let mut counts = [0; 3];
-    for event in received.try_iter() {
+    for event in collector.stop().try_iter() {
         match event {
             Received::Trace(trace) => {
                 let span = &trace.resource_spans[0].scope_spans[0].spans[0];
@@ -167,4 +212,98 @@ fn sends_all_signals_and_preserves_remote_parent_without_a_host_runtime() {
         }
     }
     assert_eq!(counts, [1, 1, 1]);
+}
+
+#[test]
+fn stalled_trace_export_does_not_block_producers_or_other_signal_drains() {
+    use opentelemetry::trace::{Span, Tracer, TracerProvider};
+
+    let (resume, paused) = oneshot::channel();
+    let collector = TestCollector::start(Some(paused));
+    let mut config = ApplicationConfig::new("saturation-test");
+    config.endpoint = Some(collector.endpoint.clone());
+    let app = Application::otlp_grpc(
+        config,
+        DeliveryConfig {
+            traces: Some(BatchDelivery {
+                queue_records: 2,
+                batch_records: 1,
+                interval: Duration::from_secs(60),
+            }),
+            logs: Some(BatchDelivery {
+                queue_records: 8,
+                batch_records: 8,
+                interval: Duration::from_secs(60),
+            }),
+            metric_interval: Some(Duration::from_secs(60)),
+            request_timeout: Some(Duration::from_secs(10)),
+            ..DeliveryConfig::default()
+        },
+    )
+    .unwrap();
+
+    let tracer = app.tracer_provider().tracer("test");
+    tracer.start("first").end();
+    let wait = Duration::from_secs(3);
+    assert!(matches!(
+        collector.received.recv_timeout(wait),
+        Ok(Received::Trace(_))
+    ));
+
+    let (produced, completed) = mpsc::channel();
+    let producers: Vec<_> = (0..4)
+        .map(|_| {
+            let tracer = tracer.clone();
+            let produced = produced.clone();
+            thread::spawn(move || {
+                for _ in 0..64 {
+                    tracer.start("overflow").end();
+                }
+                produced.send(()).unwrap();
+            })
+        })
+        .collect();
+    for _ in &producers {
+        completed
+            .recv_timeout(wait)
+            .expect("producer waited for the stalled trace export");
+    }
+    for producer in producers {
+        producer.join().unwrap();
+    }
+
+    app.meter_provider()
+        .meter("test")
+        .u64_counter("native.jobs")
+        .build()
+        .add(1, &[]);
+    let logger = app.logger_provider().logger("test");
+    let mut record = logger.create_log_record();
+    record.set_body("finish while traces are stalled".into());
+    logger.emit(record);
+
+    let draining = app.begin_shutdown().unwrap();
+    let before_resume = [
+        collector.received.recv_timeout(wait),
+        collector.received.recv_timeout(wait),
+    ];
+    resume.send(()).unwrap();
+    draining.wait(wait).unwrap();
+    assert!(
+        matches!(
+            before_resume,
+            [Ok(Received::Log(_)), Ok(Received::Metric(_))]
+                | [Ok(Received::Metric(_)), Ok(Received::Log(_))]
+        ),
+        "the log and metric drains must reach the collector before traces resume"
+    );
+    let accepted = collector
+        .stop()
+        .try_iter()
+        .map(|event| match event {
+            Received::Trace(batch) => batch.resource_spans[0].scope_spans[0].spans.len(),
+            _ => panic!("unexpected export after resuming traces"),
+        })
+        .sum::<usize>();
+    assert_eq!(accepted, 2, "only the two queued spans should be drained");
 }

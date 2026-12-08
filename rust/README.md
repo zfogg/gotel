@@ -82,9 +82,9 @@ sampling and trace state from the parent.
 
 Stop telemetry producers before shutdown. `Application::begin_shutdown` starts
 a coordinator off the calling thread. Wait on its handle with your shutdown
-budget if accepted telemetry needs to reach the collector. Timing out leaves the
-drain running for as long as the process stays up. Abrupt process termination can
-lose in-memory telemetry.
+budget if accepted telemetry needs to reach the collector. Traces, logs, and
+metrics drain concurrently. Timing out leaves the drain running for as long as
+the process stays up. Abrupt process termination can lose in-memory telemetry.
 
 
 Query helpers return driver results and errors unchanged. SQL literals are

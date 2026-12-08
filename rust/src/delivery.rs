@@ -59,7 +59,7 @@ pub struct DeliveryConfig {
     pub logs: Option<BatchDelivery>,
     /// Period between metric collections.
     pub metric_interval: Option<Duration>,
-    /// Timeout for a single request on the blocking HTTP transport.
+    /// Timeout for a single OTLP request.
     pub request_timeout: Option<Duration>,
     /// Maximum encoded bytes per uncompressed OTLP/HTTP protobuf request.
     /// Oversized batches split at record boundaries. A record that cannot fit

@@ -101,12 +101,25 @@ impl Application {
         let logs = self.logger.force_flush();
         traces.and(metrics).and(logs)
     }
-    /// Shut down all owned signals. This application must no longer start work.
+    /// Shut down all owned signals concurrently so a slow exporter cannot delay
+    /// the other signals' final export. Stop application work before calling.
     pub fn shutdown(&self) -> opentelemetry_sdk::error::OTelSdkResult {
-        let traces = self.tracer.shutdown();
-        let metrics = self.meter.shutdown();
-        let logs = self.logger.shutdown();
-        traces.and(metrics).and(logs)
+        std::thread::scope(|scope| {
+            let metrics = scope.spawn(|| self.meter.shutdown());
+            let logs = scope.spawn(|| self.logger.shutdown());
+            let traces = self.tracer.shutdown();
+            let metrics = metrics.join().unwrap_or_else(|_| {
+                Err(opentelemetry_sdk::error::OTelSdkError::InternalFailure(
+                    "metrics shutdown panicked".into(),
+                ))
+            });
+            let logs = logs.join().unwrap_or_else(|_| {
+                Err(opentelemetry_sdk::error::OTelSdkError::InternalFailure(
+                    "logs shutdown panicked".into(),
+                ))
+            });
+            traces.and(metrics).and(logs)
+        })
     }
 
     /// Start draining owned providers on a coordinator thread. Stop producers
