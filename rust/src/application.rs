@@ -4,10 +4,11 @@ use crate::{
     DeliveryConfig, PayloadStats,
 };
 use crate::{Namer, NamingError, Operation, Shutdown};
+#[cfg(feature = "sql")]
+use opentelemetry::metrics::MeterProvider;
 #[cfg(feature = "otlp")]
 use opentelemetry::KeyValue;
 use opentelemetry::{
-    metrics::MeterProvider,
     trace::{SpanKind, TraceContextExt, Tracer, TracerProvider},
     Context,
 };
@@ -77,6 +78,7 @@ impl Application {
             .start_with_context(&tracer, parent);
         Ok(Operation::new(parent.with_span(span), None, Vec::new()))
     }
+    #[cfg(feature = "sql")]
     /// Create a SQL tracer using these providers and a validated database namespace.
     pub fn database(
         &self,

@@ -15,6 +15,7 @@ mod operation;
 mod outcome;
 #[cfg(feature = "otlp")]
 mod payload;
+#[cfg(feature = "sql")]
 mod sql;
 mod trace_context;
 pub mod tracers;
@@ -29,7 +30,9 @@ pub use outcome::*;
 #[cfg(feature = "otlp")]
 pub use payload::PayloadStats;
 /// The matching native SQL API, re-exported to keep analysis types aligned.
+#[cfg(feature = "sql")]
 pub use sequel;
+#[cfg(feature = "sql")]
 pub use sql::*;
 pub use trace_context::extract_trace_context;
 

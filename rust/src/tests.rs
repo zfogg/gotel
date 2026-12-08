@@ -1,13 +1,21 @@
 use super::*;
 use opentelemetry::{
-    trace::{Span, SpanKind, Status, TraceContextExt, Tracer},
-    Context, Value,
+    trace::{Span, SpanKind, Tracer},
+    Context,
 };
+#[cfg(feature = "sql")]
+use opentelemetry::{
+    trace::{Status, TraceContextExt},
+    Value,
+};
+#[cfg(feature = "sql")]
+use opentelemetry_sdk::trace::SpanData;
 use opentelemetry_sdk::{
     logs::SdkLoggerProvider,
     metrics::SdkMeterProvider,
-    trace::{InMemorySpanExporter, SdkTracerProvider, SpanData},
+    trace::{InMemorySpanExporter, SdkTracerProvider},
 };
+#[cfg(feature = "sql")]
 use std::{future::Future, sync::Arc, task::Poll};
 
 fn fixture() -> (Application, InMemorySpanExporter) {
@@ -24,6 +32,7 @@ fn fixture() -> (Application, InMemorySpanExporter) {
     .unwrap();
     (app, exporter)
 }
+#[cfg(feature = "sql")]
 fn attr<'a>(span: &'a SpanData, key: &str) -> &'a Value {
     &span
         .attributes
@@ -32,19 +41,24 @@ fn attr<'a>(span: &'a SpanData, key: &str) -> &'a Value {
         .unwrap_or_else(|| panic!("missing {key}"))
         .value
 }
+#[cfg(feature = "sql")]
 fn has(span: &SpanData, key: &str) -> bool {
     span.attributes.iter().any(|a| a.key.as_str() == key)
 }
 
+#[cfg(feature = "sql")]
 #[derive(Debug)]
 struct DriverError(Arc<str>);
+#[cfg(feature = "sql")]
 impl std::fmt::Display for DriverError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(&self.0)
     }
 }
+#[cfg(feature = "sql")]
 impl std::error::Error for DriverError {}
 
+#[cfg(feature = "sql")]
 #[test]
 fn sql_parents_results_privacy_and_wire_metadata() {
     let (app, exporter) = fixture();
@@ -105,6 +119,7 @@ fn sql_parents_results_privacy_and_wire_metadata() {
     app.shutdown().unwrap();
 }
 
+#[cfg(feature = "sql")]
 #[test]
 fn errors_outcomes_and_driver_identity_are_preserved() {
     let (app, exporter) = fixture();
@@ -140,6 +155,7 @@ fn errors_outcomes_and_driver_identity_are_preserved() {
         .any(|e| e.name == "work_budget_exhausted"));
 }
 
+#[cfg(feature = "sql")]
 #[test]
 fn malformed_limits_policy_and_analysis_callbacks_do_not_block_execution() {
     let (app, exporter) = fixture();
@@ -210,6 +226,7 @@ fn malformed_limits_policy_and_analysis_callbacks_do_not_block_execution() {
     }
 }
 
+#[cfg(feature = "sql")]
 #[test]
 fn transport_is_bounded_before_json_allocation() {
     let (app, _) = fixture();
@@ -239,6 +256,7 @@ fn transport_is_bounded_before_json_allocation() {
         .any(|a| a.key.as_str() == "gotel.db.query.binds"));
 }
 
+#[cfg(feature = "sql")]
 #[test]
 fn async_poll_context_is_scoped_and_dropped_futures_are_cancelled() {
     let (app, exporter) = fixture();
@@ -311,6 +329,7 @@ fn async_poll_context_is_scoped_and_dropped_futures_are_cancelled() {
     assert!(!Context::current().span().span_context().is_valid());
 }
 
+#[cfg(feature = "sql")]
 #[test]
 fn panic_cleans_up_without_recording_messages() {
     let (app, exporter) = fixture();
@@ -348,13 +367,16 @@ fn naming_and_http_url_privacy() {
     .unwrap();
     assert_eq!(name, "http.client.GET /orders/:id");
     assert!(!name.contains("PRIVATE"));
-    let (app, _) = fixture();
-    let sql = app
-        .database("storage.postgres", sequel::Dialect::PostgreSql, "test")
-        .unwrap();
-    let metadata = sql.inspect(Query::new("PRIVATE LABEL 'SQL'", "SELECT 1"));
-    assert_eq!(metadata.name, "storage.postgres.SQL");
-    assert!(!format!("{metadata:?}").contains("PRIVATE LABEL"));
+    #[cfg(feature = "sql")]
+    {
+        let (app, _) = fixture();
+        let sql = app
+            .database("storage.postgres", sequel::Dialect::PostgreSql, "test")
+            .unwrap();
+        let metadata = sql.inspect(Query::new("PRIVATE LABEL 'SQL'", "SELECT 1"));
+        assert_eq!(metadata.name, "storage.postgres.SQL");
+        assert!(!format!("{metadata:?}").contains("PRIVATE LABEL"));
+    }
 }
 
 #[test]

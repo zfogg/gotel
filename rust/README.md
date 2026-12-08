@@ -24,7 +24,7 @@ described in [Sequel's Rust installation guide](https://github.com/zfogg/sequel/
 
 ```no_run
 # fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-# #[cfg(feature = "otlp")]
+# #[cfg(all(feature = "otlp", feature = "sql"))]
 # {
 use gotel::{Application, ApplicationConfig, Query};
 use gotel::opentelemetry::Context;
@@ -49,6 +49,9 @@ app.shutdown()?;
 configuration. It never installs global providers. Initialize and shut down its
 blocking HTTP client outside an async runtime, or in a blocking task. Disable
 default features to supply your own providers through `Application::with_providers`.
+Programs that already link a SQL engine can disable default features and enable
+only `otlp` or `otlp-grpc`. The `sql` feature gates Sequel and SQL helpers.
+Database adapters enable it automatically.
 
 For an embedded host that resolves telemetry settings once, use `Application::otlp_with_delivery`
 with a `DeliveryConfig`. Set trace and log queue capacity, record count per export,

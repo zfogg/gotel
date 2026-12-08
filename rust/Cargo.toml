@@ -9,15 +9,16 @@ repository = "https://github.com/zfogg/gotel"
 readme = "README.md"
 
 [features]
-default = ["otlp"]
+default = ["otlp", "sql"]
+sql = ["dep:sequel", "dep:serde_json"]
 otlp = ["dep:async-trait", "dep:opentelemetry-http", "dep:opentelemetry-otlp", "dep:opentelemetry-proto", "dep:prost", "dep:reqwest"]
 otlp-grpc = ["otlp", "dep:tokio", "opentelemetry-otlp/grpc-tonic", "opentelemetry-otlp/tls-aws-lc", "opentelemetry-otlp/tls-roots"]
 http-reqwest = ["dep:reqwest"]
 http-axum = ["dep:axum", "dep:http-body", "dep:pin-project-lite"]
-db-sqlx = ["dep:sqlx", "dep:futures-core", "dep:pin-project-lite"]
-db-rusqlite = ["dep:rusqlite"]
-db-duckdb = ["dep:duckdb"]
-db-clickhouse = ["dep:clickhouse", "dep:serde"]
+db-sqlx = ["sql", "dep:sqlx", "dep:futures-core", "dep:pin-project-lite"]
+db-rusqlite = ["sql", "dep:rusqlite"]
+db-duckdb = ["sql", "dep:duckdb"]
+db-clickhouse = ["sql", "dep:clickhouse", "dep:serde"]
 redis = ["dep:redis"]
 
 [dependencies]
@@ -25,11 +26,11 @@ async-trait = { version = "0.1", optional = true }
 opentelemetry-http = { version = "0.33.1", optional = true }
 opentelemetry-proto = { version = "0.33.1", default-features = false, features = ["gen-tonic-messages", "trace", "metrics", "logs"], optional = true }
 prost = { version = "0.14", optional = true }
-sequel = { git = "https://github.com/zfogg/sequel", rev = "a34d8ebbb4a3e5c4564a9919b44b1ae1991ac410", version = "0.2.5" }
+sequel = { git = "https://github.com/zfogg/sequel", rev = "a34d8ebbb4a3e5c4564a9919b44b1ae1991ac410", version = "0.2.5", optional = true }
 opentelemetry = { version = "0.33.1", features = ["trace", "metrics", "logs"] }
 opentelemetry_sdk = { version = "0.33.1", features = ["trace", "metrics", "logs"] }
 opentelemetry-otlp = { version = "0.33.1", default-features = false, features = ["trace", "metrics", "logs", "http-proto", "reqwest-blocking-client", "reqwest-rustls"], optional = true }
-serde_json = "1"
+serde_json = { version = "1", optional = true }
 url = "2"
 reqwest = { version = "0.13.1", default-features = false, features = ["blocking", "rustls"], optional = true }
 axum = { version = "0.8.9", default-features = false, features = ["matched-path"], optional = true }

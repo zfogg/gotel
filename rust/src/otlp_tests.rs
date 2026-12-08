@@ -90,15 +90,26 @@ fn exports_all_signals_to_prefixed_endpoint() {
         },
     )
     .unwrap();
-    let db = app
-        .database("storage.sqlite", sequel::Dialect::Sqlite, "test")
+    #[cfg(feature = "sql")]
+    {
+        let db = app
+            .database("storage.sqlite", sequel::Dialect::Sqlite, "test")
+            .unwrap();
+        db.query(
+            &Context::new(),
+            Query::new("Read", "SELECT 'PRIVATE_LITERAL'"),
+            || Ok::<_, ()>(()),
+        )
         .unwrap();
-    db.query(
+    }
+    #[cfg(not(feature = "sql"))]
+    app.operation(
         &Context::new(),
-        Query::new("Read", "SELECT 'PRIVATE_LITERAL'"),
-        || Ok::<_, ()>(()),
+        "Read",
+        opentelemetry::trace::SpanKind::Internal,
     )
-    .unwrap();
+    .unwrap()
+    .finish(Outcome::Success, None);
     app.meter_provider()
         .meter("test")
         .u64_counter("test.counter")
@@ -163,20 +174,25 @@ fn exports_all_signals_to_prefixed_endpoint() {
     };
     let traces = ExportTraceServiceRequest::decode(body("traces")).unwrap();
     let spans = &traces.resource_spans[0].scope_spans[0].spans;
-    assert_eq!(spans[0].name, "storage.sqlite.Read");
-    assert!(spans[0].attributes.iter().any(|a| a.key == "db.query.text"));
-    assert!(spans[0]
-        .attributes
-        .iter()
-        .any(|a| a.key == "db.query.diagnostics"));
-    assert!(!format!("{traces:?}").contains("PRIVATE_LITERAL"));
+    #[cfg(feature = "sql")]
+    {
+        assert_eq!(spans[0].name, "storage.sqlite.Read");
+        assert!(spans[0].attributes.iter().any(|a| a.key == "db.query.text"));
+        assert!(spans[0]
+            .attributes
+            .iter()
+            .any(|a| a.key == "db.query.diagnostics"));
+        assert!(!format!("{traces:?}").contains("PRIVATE_LITERAL"));
+    }
+    #[cfg(not(feature = "sql"))]
+    assert_eq!(spans[0].name, "rust-export-test.Read");
     let metrics = ExportMetricsServiceRequest::decode(body("metrics")).unwrap();
     assert!(metrics
         .resource_metrics
         .iter()
         .flat_map(|r| &r.scope_metrics)
         .flat_map(|s| &s.metrics)
-        .any(|m| m.name == "gotel.db.query.count"));
+        .any(|m| m.name == "test.counter"));
     let batches = requests
         .iter()
         .filter(|(path, _)| path == "/collector/v1/logs")
