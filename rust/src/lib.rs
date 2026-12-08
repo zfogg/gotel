@@ -8,12 +8,15 @@
 
 mod application;
 mod delivery;
+#[cfg(feature = "otlp-grpc")]
+mod grpc;
 mod naming;
 mod operation;
 mod outcome;
 #[cfg(feature = "otlp")]
 mod payload;
 mod sql;
+mod trace_context;
 pub mod tracers;
 
 pub use application::*;
@@ -28,9 +31,12 @@ pub use payload::PayloadStats;
 /// The matching native SQL API, re-exported to keep analysis types aligned.
 pub use sequel;
 pub use sql::*;
+pub use trace_context::extract_trace_context;
 
 #[cfg(test)]
 mod tests;
 
+#[cfg(all(test, feature = "otlp-grpc"))]
+mod grpc_tests;
 #[cfg(all(test, feature = "otlp"))]
 mod otlp_tests;

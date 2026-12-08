@@ -64,6 +64,18 @@ have succeeded stops that split export without replaying its accepted prefix.
 The SDK keeps its own upper bound on the original serialized batch. Queue
 capacity still counts records and does not bound their in-memory byte size.
 
+Enable `otlp-grpc` to use `Application::otlp_grpc(config, delivery)`. The endpoint
+is the gRPC collector authority, such as `http://localhost:4317`. A dedicated
+Tokio driver handles network I/O. The SDK uses the same background queues as
+the HTTP setup, and the embedding application needs no Tokio runtime.
+The encoded-request splitter applies to HTTP protobuf.
+
+An embedded host can pass W3C `traceparent` and `tracestate` with each work
+request. Call `extract_trace_context` and carry the resulting owned context
+to the queued operation, including across threads. The receiver preserves
+sampling and trace state from the parent.
+
+
 
 Stop telemetry producers before shutdown. `Application::begin_shutdown` starts
 a coordinator off the calling thread. Wait on its handle with your shutdown

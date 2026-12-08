@@ -11,12 +11,15 @@ use opentelemetry::{
     trace::{SpanKind, TraceContextExt, Tracer, TracerProvider},
     Context,
 };
-#[cfg(feature = "otlp")]
-use opentelemetry_sdk::{
-    logs::BatchLogProcessor, metrics::PeriodicReader, trace::BatchSpanProcessor,
-};
 use opentelemetry_sdk::{
     logs::SdkLoggerProvider, metrics::SdkMeterProvider, trace::SdkTracerProvider,
+};
+#[cfg(feature = "otlp")]
+use opentelemetry_sdk::{
+    logs::{BatchLogProcessor, LogExporter},
+    metrics::{exporter::PushMetricExporter, PeriodicReader},
+    trace::{BatchSpanProcessor, SpanExporter},
+    Resource,
 };
 #[cfg(feature = "otlp")]
 use std::sync::Arc;
@@ -112,16 +115,18 @@ impl Application {
     }
 }
 
-/// OTLP/HTTP configuration. Exporters also honor the standard OTEL environment.
+/// OTLP configuration. Exporters also honor the standard OTEL environment.
 #[cfg(feature = "otlp")]
 pub struct ApplicationConfig {
     /// Source-owned service identity and operation prefix.
     pub service_name: String,
-    /// Optional base HTTP(S) endpoint. Signal paths are appended, preserving prefixes.
+    /// Optional collector endpoint. HTTP appends signal paths and keeps the
+    /// prefix. For gRPC this is the collector authority, including its port.
     pub endpoint: Option<String>,
     /// Explicit resources override detected attributes. Do not include secrets.
     pub resources: Vec<KeyValue>,
-    /// Bypass environment proxies, useful for an explicitly local collector.
+    /// Bypass environment proxies for HTTP, useful for a localhost collector.
+    /// The gRPC transport makes a direct connection.
     pub bypass_proxy: bool,
 }
 #[cfg(feature = "otlp")]
@@ -167,28 +172,7 @@ impl Application {
             client = client.no_proxy();
         }
         let client = client.build()?;
-        let resource = opentelemetry_sdk::Resource::builder()
-            .with_service_name(config.service_name)
-            .with_attributes([
-                KeyValue::new("process.pid", i64::from(std::process::id())),
-                KeyValue::new(
-                    "os.type",
-                    match std::env::consts::OS {
-                        "macos" => "darwin",
-                        other => other,
-                    },
-                ),
-                KeyValue::new(
-                    "host.arch",
-                    match std::env::consts::ARCH {
-                        "x86_64" => "amd64",
-                        "aarch64" => "arm64",
-                        other => other,
-                    },
-                ),
-            ])
-            .with_attributes(config.resources)
-            .build();
+        let resource = telemetry_resource(config.service_name, config.resources);
         let payload = Arc::new(PayloadCounters::default());
         let http_client = |signal| PayloadClient {
             inner: client.clone(),
@@ -215,6 +199,26 @@ impl Application {
         let trace_exporter = traces.build()?;
         let metric_exporter = metrics.build()?;
         let log_exporter = logs.build()?;
+        Ok(Self::with_otlp_exporters(
+            names,
+            resource,
+            delivery,
+            delivery.max_request_bytes.map(|_| payload),
+            (trace_exporter, metric_exporter, log_exporter),
+        ))
+    }
+
+    pub(crate) fn with_otlp_exporters(
+        names: Namer,
+        resource: Resource,
+        delivery: DeliveryConfig,
+        payload: Option<Arc<PayloadCounters>>,
+        (trace_exporter, metric_exporter, log_exporter): (
+            impl SpanExporter + 'static,
+            impl PushMetricExporter,
+            impl LogExporter + 'static,
+        ),
+    ) -> Self {
         let mut trace_processor = BatchSpanProcessor::builder(trace_exporter);
         if let Some(batch) = delivery.traces {
             trace_processor = trace_processor.with_batch_config(
@@ -251,13 +255,13 @@ impl Application {
             .with_resource(resource)
             .with_log_processor(log_processor.build())
             .build();
-        Ok(Self {
+        Self {
             tracer,
             meter,
             logger,
             names,
-            payload: delivery.max_request_bytes.map(|_| payload),
-        })
+            payload,
+        }
     }
 
     /// Check the payload limiter without emitting telemetry itself.
@@ -280,4 +284,30 @@ fn signal_endpoint(base: &str, signal: &str) -> Result<String, InitError> {
         endpoint.path().trim_end_matches('/')
     ));
     Ok(endpoint.into())
+}
+
+#[cfg(feature = "otlp")]
+pub(crate) fn telemetry_resource(service_name: String, resources: Vec<KeyValue>) -> Resource {
+    Resource::builder()
+        .with_service_name(service_name)
+        .with_attributes([
+            KeyValue::new("process.pid", i64::from(std::process::id())),
+            KeyValue::new(
+                "os.type",
+                match std::env::consts::OS {
+                    "macos" => "darwin",
+                    other => other,
+                },
+            ),
+            KeyValue::new(
+                "host.arch",
+                match std::env::consts::ARCH {
+                    "x86_64" => "amd64",
+                    "aarch64" => "arm64",
+                    other => other,
+                },
+            ),
+        ])
+        .with_attributes(resources)
+        .build()
 }
