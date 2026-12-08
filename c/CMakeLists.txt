@@ -58,7 +58,7 @@ include(cmake/TextDependencies.cmake)
 if(NOT TARGET sequel::sequel)
   FetchContent_Declare(sequel
     GIT_REPOSITORY https://github.com/zfogg/sequel.git
-    GIT_TAG ba6d16da053b070ff2b8252a497db1111ee179ef)
+    GIT_TAG b1928bab2fc364ca5999bdb90ae2df25618c1621)
   FetchContent_MakeAvailable(sequel)
 endif()
 
