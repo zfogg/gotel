@@ -23,7 +23,7 @@ from gotel import Application
 import sequel
 from gotel.otelhost import Config, start
 from gotel.testing import Capture
-query = sequel.inspect("SELECT * FROM builds FINAL PREWHERE id={id:UInt64}", dialect=sequel.Dialect.CLICKHOUSE)
+query = sequel.metadata("SELECT * FROM builds FINAL PREWHERE id={id:UInt64}", dialect=sequel.Dialect.CLICKHOUSE)
 assert query.operation == 'SELECT' and '{id' not in query.text
 assert 'FINAL PREWHERE' in query.summary
 assert sequel.format_sql('SELECT 1')

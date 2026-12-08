@@ -20,7 +20,7 @@ db-clickhouse = ["dep:clickhouse", "dep:serde"]
 redis = ["dep:redis"]
 
 [dependencies]
-sequel = { git = "https://github.com/zfogg/sequel", tag = "v0.2.1", version = "0.2.1" }
+sequel = { git = "https://github.com/zfogg/sequel", rev = "25635cab133e80a664dbc8d84288289cd7fb5074", version = "0.2.5" }
 opentelemetry = { version = "0.33.1", features = ["trace", "metrics", "logs"] }
 opentelemetry_sdk = { version = "0.33.1", features = ["trace", "metrics", "logs"] }
 opentelemetry-otlp = { version = "0.33.1", default-features = false, features = ["trace", "metrics", "logs", "http-proto", "reqwest-blocking-client", "reqwest-rustls"], optional = true }

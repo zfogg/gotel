@@ -105,6 +105,10 @@ github.com/zfogg/sequel v0.0.0-20261103014322-b9b9db190fd3 h1:zMiitINhPkDwXpR1um
 github.com/zfogg/sequel v0.0.0-20261103014322-b9b9db190fd3/go.mod h1:ra3wI+JxxpmqCdtreXQgYooB74Ov5iCN3tfYKh4WxnI=
 github.com/zfogg/sequel v0.0.0-20261108204859-f0865335e0c9 h1:t8D8cdOYQ1flCGlEAeDlxIqTRQ3QuS66x/S526+icGk=
 github.com/zfogg/sequel v0.0.0-20261108204859-f0865335e0c9/go.mod h1:ra3wI+JxxpmqCdtreXQgYooB74Ov5iCN3tfYKh4WxnI=
+github.com/zfogg/sequel v0.2.6-0.20261208012616-fd4b6c39ce29 h1:+PdjJbRtHTjAWfdGx/cfd6tLNFMZPPKt2gTIEcMdzj8=
+github.com/zfogg/sequel v0.2.6-0.20261208012616-fd4b6c39ce29/go.mod h1:ra3wI+JxxpmqCdtreXQgYooB74Ov5iCN3tfYKh4WxnI=
+github.com/zfogg/sequel v0.2.6-0.20261208014328-25635cab133e h1:gUO8D9RozrVudzmJ5ormGJ3WIbHhv0hX6ZHlEpNgJKo=
+github.com/zfogg/sequel v0.2.6-0.20261208014328-25635cab133e/go.mod h1:ra3wI+JxxpmqCdtreXQgYooB74Ov5iCN3tfYKh4WxnI=
 go.opentelemetry.io/auto/sdk v1.2.1 h1:jXsnJ4Lmnqd11kwkBV2LgLoFMZKizbCi5fNZ/ipaZ64=
 go.opentelemetry.io/auto/sdk v1.2.1/go.mod h1:KRTj+aOaElaLi+wW1kO/DZRXwkF4C5xPbEe3ZiIhN7Y=
 go.opentelemetry.io/contrib/bridges/otelslog v0.19.0 h1:5RgvxieNq9tS3ewrV1vnODvbHPfKUIJcYtF9Cvz+6aQ=

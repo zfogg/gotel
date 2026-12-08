@@ -54,9 +54,9 @@ int main(int argc, char **argv) {
                            "SELECT /* LITERAL_SECRET"};
   for (size_t i = 0; i < sizeof(queries) / sizeof(*queries); ++i) {
     for (int omit = 0; omit < 2; ++omit) {
-      sequel_options_t policy = {.omit_query_text = omit};
+      sequel_metadata_options_t policy = {.omit_query_text = omit};
       sequel_metadata_t metadata;
-      sequel_inspect(queries[i], &policy, &metadata);
+      sequel_metadata(queries[i], &policy, &metadata);
       gotel_scope_t scope;
       gotel_begin(host, &scope, 0, NULL);
       otlp_span_set_attribute_int(scope.span, "test.case", (int64_t)i);
@@ -78,7 +78,7 @@ int main(int argc, char **argv) {
   memset(large + padding + 7, 'a', identifier);
   strcpy(large + padding + 7 + identifier, ";");
   sequel_metadata_t metadata;
-  CHECK(sequel_inspect(large, NULL, &metadata) == SEQUEL_OK);
+  CHECK(sequel_metadata(large, NULL, &metadata) == SEQUEL_OK);
   CHECK(strlen(metadata.text) > 32768 && !metadata.truncated);
   gotel_scope_t scope;
   gotel_begin(host, &scope, 0, NULL);
@@ -90,8 +90,8 @@ int main(int argc, char **argv) {
   free(large);
   gotel_end(&scope);
   /* Metadata-only APIs must not diagnose truncation or dereference NULL text. */
-  sequel_options_t truncated_policy = {.max_query_text_bytes = 8};
-  CHECK(sequel_inspect("SELECT (column) FROM records", &truncated_policy, &metadata) == SEQUEL_OK);
+  sequel_metadata_options_t truncated_policy = {.max_query_text_bytes = 8};
+  CHECK(sequel_metadata("SELECT (column) FROM records", &truncated_policy, &metadata) == SEQUEL_OK);
   CHECK(metadata.truncated);
   gotel_begin(host, &scope, 0, NULL);
   otlp_span_set_attribute_int(scope.span, "test.case", 6);
