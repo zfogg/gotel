@@ -7,6 +7,7 @@
 #![doc(html_root_url = "https://zfogg.github.io/gotel/rust")]
 
 mod application;
+mod delivery;
 mod naming;
 mod operation;
 mod outcome;
@@ -14,6 +15,7 @@ mod sql;
 pub mod tracers;
 
 pub use application::*;
+pub use delivery::*;
 pub use naming::*;
 /// OpenTelemetry API types used by Gotel's public interface.
 pub use opentelemetry;

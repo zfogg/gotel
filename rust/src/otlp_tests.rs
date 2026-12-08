@@ -74,7 +74,21 @@ fn exports_all_signals_to_prefixed_endpoint() {
     let mut config = ApplicationConfig::new("rust-export-test");
     config.endpoint = Some(format!("http://{address}/collector"));
     config.bypass_proxy = true;
-    let app = Application::otlp(config).unwrap();
+    let batch = BatchDelivery {
+        queue_records: 32,
+        batch_records: 1,
+        interval: Duration::from_secs(60),
+    };
+    let app = Application::otlp_with_delivery(
+        config,
+        DeliveryConfig {
+            traces: Some(batch),
+            logs: Some(batch),
+            metric_interval: Some(Duration::from_secs(60)),
+            request_timeout: Some(Duration::from_secs(5)),
+        },
+    )
+    .unwrap();
     let db = app
         .database("storage.sqlite", sequel::Dialect::Sqlite, "test")
         .unwrap();
@@ -90,11 +104,15 @@ fn exports_all_signals_to_prefixed_endpoint() {
         .build()
         .add(1, &[]);
     let logger = app.logger_provider().logger("test");
-    let mut record = logger.create_log_record();
-    record.set_body("safe structured log".into());
-    logger.emit(record);
-    app.force_flush().unwrap();
-    app.shutdown().unwrap();
+    for ordinal in 0..2 {
+        let mut record = logger.create_log_record();
+        record.set_body(format!("safe structured log {ordinal}").into());
+        logger.emit(record);
+    }
+    app.begin_shutdown()
+        .unwrap()
+        .wait(Duration::from_secs(10))
+        .unwrap();
     done.store(true, Ordering::Relaxed);
     collector.join().unwrap();
     let requests = received.lock().unwrap();
@@ -126,6 +144,33 @@ fn exports_all_signals_to_prefixed_endpoint() {
         .flat_map(|r| &r.scope_metrics)
         .flat_map(|s| &s.metrics)
         .any(|m| m.name == "gotel.db.query.count"));
-    let logs = ExportLogsServiceRequest::decode(body("logs")).unwrap();
-    assert_eq!(logs.resource_logs[0].scope_logs[0].log_records.len(), 1);
+    let batches = requests
+        .iter()
+        .filter(|(path, _)| path == "/collector/v1/logs")
+        .map(|(_, body)| {
+            let logs = ExportLogsServiceRequest::decode(body.as_slice()).unwrap();
+            logs.resource_logs[0].scope_logs[0].log_records.len()
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(batches, [1, 1]);
+}
+
+#[test]
+fn rejects_invalid_export_limits_before_creating_workers() {
+    let batch = BatchDelivery {
+        queue_records: 8,
+        batch_records: 9,
+        interval: Duration::from_secs(1),
+    };
+    let result = Application::otlp_with_delivery(
+        ApplicationConfig::new("invalid-limits"),
+        DeliveryConfig {
+            traces: Some(batch),
+            ..DeliveryConfig::default()
+        },
+    );
+    let Err(error) = result else {
+        panic!("invalid settings started telemetry workers");
+    };
+    assert!(error.to_string().contains("trace batch limits"));
 }

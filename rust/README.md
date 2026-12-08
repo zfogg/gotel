@@ -50,6 +50,19 @@ configuration. It never installs global providers. Initialize and shut down its
 blocking HTTP client outside an async runtime, or in a blocking task. Disable
 default features to supply your own providers through `Application::with_providers`.
 
+For an embedded host that resolves telemetry settings once, use `Application::otlp_with_delivery`
+with a `DeliveryConfig`. Set trace and log queue capacity, record count per export,
+and export interval independently. Unset options retain SDK environment defaults.
+Full queues drop incoming records so application threads can continue. Consider
+sampling and keeping records small when choosing limits.
+
+Stop telemetry producers before shutdown. `Application::begin_shutdown` starts
+a coordinator off the calling thread. Wait on its handle with your shutdown
+budget if accepted telemetry needs to reach the collector. Timing out leaves the
+drain running for as long as the process stays up. Abrupt process termination can
+lose in-memory telemetry.
+
+
 Query helpers return driver results and errors unchanged. SQL literals are
 sanitized before export; malformed input omits query text and includes canonical
 `db.query.diagnostics`. Diagnostics are always a string array, including an empty

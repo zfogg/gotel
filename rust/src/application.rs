@@ -1,10 +1,16 @@
-use crate::{Namer, NamingError, Operation};
+#[cfg(feature = "otlp")]
+use crate::DeliveryConfig;
+use crate::{Namer, NamingError, Operation, Shutdown};
 #[cfg(feature = "otlp")]
 use opentelemetry::KeyValue;
 use opentelemetry::{
     metrics::MeterProvider,
     trace::{SpanKind, TraceContextExt, Tracer, TracerProvider},
     Context,
+};
+#[cfg(feature = "otlp")]
+use opentelemetry_sdk::{
+    logs::BatchLogProcessor, metrics::PeriodicReader, trace::BatchSpanProcessor,
 };
 use opentelemetry_sdk::{
     logs::SdkLoggerProvider, metrics::SdkMeterProvider, trace::SdkTracerProvider,
@@ -88,6 +94,13 @@ impl Application {
         let logs = self.logger.shutdown();
         traces.and(metrics).and(logs)
     }
+
+    /// Start draining owned providers on a coordinator thread. Stop producers
+    /// before calling this method, including operations using cloned providers.
+    /// Waiting is optional and can have a deadline independent of the exporter.
+    pub fn begin_shutdown(self) -> std::io::Result<Shutdown> {
+        Shutdown::start(self)
+    }
 }
 
 /// OTLP/HTTP configuration. Exporters also honor the standard OTEL environment.
@@ -125,9 +138,22 @@ impl Application {
     /// Build owned HTTP/protobuf trace, metric and log pipelines. No Tokio runtime
     /// is required: batch/periodic exporters use SDK workers and a blocking client.
     pub fn otlp(config: ApplicationConfig) -> Result<Self, InitError> {
+        Self::otlp_with_delivery(config, DeliveryConfig::default())
+    }
+
+    /// Build the same background workers with explicit delivery overrides.
+    /// Settings left unset are taken from the OpenTelemetry SDK environment.
+    pub fn otlp_with_delivery(
+        config: ApplicationConfig,
+        delivery: DeliveryConfig,
+    ) -> Result<Self, InitError> {
         use opentelemetry_otlp::{WithExportConfig, WithHttpConfig};
+        delivery.validate()?;
         let names = Namer::new(config.service_name.clone())?;
         let mut client = reqwest::blocking::Client::builder();
+        if let Some(timeout) = delivery.request_timeout {
+            client = client.timeout(timeout);
+        }
         if config.bypass_proxy {
             client = client.no_proxy();
         }
@@ -173,17 +199,41 @@ impl Application {
         let trace_exporter = traces.build()?;
         let metric_exporter = metrics.build()?;
         let log_exporter = logs.build()?;
+        let mut trace_processor = BatchSpanProcessor::builder(trace_exporter);
+        if let Some(batch) = delivery.traces {
+            trace_processor = trace_processor.with_batch_config(
+                opentelemetry_sdk::trace::BatchConfigBuilder::default()
+                    .with_max_queue_size(batch.queue_records)
+                    .with_max_export_batch_size(batch.batch_records)
+                    .with_scheduled_delay(batch.interval)
+                    .build(),
+            );
+        }
+        let mut metric_reader = PeriodicReader::builder(metric_exporter);
+        if let Some(interval) = delivery.metric_interval {
+            metric_reader = metric_reader.with_interval(interval);
+        }
+        let mut log_processor = BatchLogProcessor::builder(log_exporter);
+        if let Some(batch) = delivery.logs {
+            log_processor = log_processor.with_batch_config(
+                opentelemetry_sdk::logs::BatchConfigBuilder::default()
+                    .with_max_queue_size(batch.queue_records)
+                    .with_max_export_batch_size(batch.batch_records)
+                    .with_scheduled_delay(batch.interval)
+                    .build(),
+            );
+        }
         let tracer = SdkTracerProvider::builder()
             .with_resource(resource.clone())
-            .with_batch_exporter(trace_exporter)
+            .with_span_processor(trace_processor.build())
             .build();
         let meter = SdkMeterProvider::builder()
             .with_resource(resource.clone())
-            .with_periodic_exporter(metric_exporter)
+            .with_reader(metric_reader.build())
             .build();
         let logger = SdkLoggerProvider::builder()
             .with_resource(resource)
-            .with_batch_exporter(log_exporter)
+            .with_log_processor(log_processor.build())
             .build();
         Ok(Self {
             tracer,
