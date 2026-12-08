@@ -6,7 +6,7 @@ readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]
 requires-python = ">=3.11"
-dependencies = ["sequel @ git+https://github.com/zfogg/sequel.git@25635cab133e80a664dbc8d84288289cd7fb5074", "opentelemetry-api>=1.30,<2", "opentelemetry-instrumentation>=0.51b0,<1", "opentelemetry-sdk>=1.30,<2", "opentelemetry-exporter-otlp-proto-http>=1.30,<2"]
+dependencies = ["sequel @ git+https://github.com/zfogg/sequel.git@ba6d16da053b070ff2b8252a497db1111ee179ef", "opentelemetry-api>=1.30,<2", "opentelemetry-instrumentation>=0.51b0,<1", "opentelemetry-sdk>=1.30,<2", "opentelemetry-exporter-otlp-proto-http>=1.30,<2"]
 
 [project.optional-dependencies]
 grpc = ["opentelemetry-exporter-otlp-proto-grpc>=1.30,<2"]

@@ -2341,7 +2341,7 @@ checksum = "8a7852d02fc848982e0c167ef163aaff9cd91dc640ba85e263cb1ce46fae51cd"
 [[package]]
 name = "sequel"
 version = "0.2.5"
-source = "git+https://github.com/zfogg/sequel?rev=25635cab133e80a664dbc8d84288289cd7fb5074#25635cab133e80a664dbc8d84288289cd7fb5074"
+source = "git+https://github.com/zfogg/sequel?rev=ba6d16da053b070ff2b8252a497db1111ee179ef#ba6d16da053b070ff2b8252a497db1111ee179ef"
 dependencies = [
  "cc",
 ]
