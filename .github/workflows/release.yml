@@ -44,114 +44,14 @@ jobs:
 
   c-libraries:
     needs: validate
-    runs-on: ${{ matrix.runner }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - { runner: ubuntu-24.04, os: linux, arch: x64 }
-          - { runner: ubuntu-24.04-arm, os: linux, arch: arm64 }
-          - { runner: macos-26-intel, os: macos, arch: x64 }
-          - { runner: macos-26, os: macos, arch: arm64 }
-          - { runner: windows-2025, os: windows, arch: x64, triplet: x64-windows, msvc_arch: amd64 }
-          - { runner: windows-11-arm, os: windows, arch: arm64, triplet: arm64-windows, msvc_arch: amd64_arm64 }
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          submodules: recursive
-      - uses: astral-sh/setup-uv@v6
-      - uses: actions/setup-python@v5
-        with:
-          python-version: '3.12'
-          # x64 Python can launch native ARM64 test executables on Windows ARM.
-          architecture: ${{ matrix.os == 'windows' && 'x64' || matrix.arch }}
-      - name: Install gRPC test peers
-        run: uv pip install --system -r c/tests/requirements-grpc.txt
-      - name: Install Linux dependencies
-        if: matrix.os == 'linux'
-        run: bash scripts/install-deps.sh linux
-      - name: Install macOS dependencies
-        if: matrix.os == 'macos'
-        run: bash scripts/install-deps.sh macos
-      - uses: ilammy/msvc-dev-cmd@v1
-        if: matrix.os == 'windows'
-        with:
-          arch: ${{ matrix.msvc_arch }}
-      - name: Validate Windows build tools
-        if: matrix.os == 'windows'
-        shell: pwsh
-        run: ./scripts/install-deps.ps1
-      - name: Install Windows native dependencies
-        if: matrix.os == 'windows'
-        shell: pwsh
-        env:
-          VCPKG_TRIPLET: ${{ matrix.triplet }}
-        run: |
-          vcpkg install "openssl:$env:VCPKG_TRIPLET" "sqlite3:$env:VCPKG_TRIPLET" "pcre2:$env:VCPKG_TRIPLET" "utf8proc:$env:VCPKG_TRIPLET"
-      - name: Build, test, and package static and shared libraries on Unix
-        if: matrix.os != 'windows'
-        shell: bash
-        run: |
-          osx_args=()
-          compiler=clang
-          if [[ '${{ matrix.os }}' == macos ]]; then
-            compiler="$(xcrun --find clang)"
-            export OPENSSL_ROOT_DIR="$(brew --prefix openssl@3)"
-            osx_args=(-DCMAKE_OSX_DEPLOYMENT_TARGET=14.0)
-          fi
-          for linkage in static shared; do
-            shared=OFF
-            if [[ "$linkage" == shared ]]; then shared=ON; fi
-            cmake -S c -B "c/build-$linkage" -G Ninja \
-              -DCMAKE_C_COMPILER="$compiler" -DCMAKE_BUILD_TYPE=Release \
-              -DPython3_EXECUTABLE="$(command -v python)" \
-              -DCMAKE_C_EXTENSIONS=OFF -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
-              -DBUILD_SHARED_LIBS="$shared" \
-              -DGOTEL_BUILD_TESTS=ON -DGOTEL_WITH_SQLITE=ON -DGOTEL_WITH_GRPC=ON "${osx_args[@]}"
-            cmake --build "c/build-$linkage" --parallel 4
-            ctest --test-dir "c/build-$linkage" --output-on-failure --parallel 4
-            python scripts/package_release.py c \
-              --tag '${{ needs.validate.outputs.tag }}' \
-              --build "c/build-$linkage" \
-              --otlp-source "c/build-$linkage/.deps-cache/otlp_c-src" \
-              --nghttp2-source "c/build-$linkage/.deps-cache/gotel_nghttp2-src" \
-              --expected-arch '${{ matrix.arch }}' \
-              --linkage "$linkage" --output release-assets
-          done
-      - name: Build, test, and package static and shared libraries on Windows
-        if: matrix.os == 'windows'
-        shell: pwsh
-        env:
-          VCPKG_TRIPLET: ${{ matrix.triplet }}
-        run: |
-          foreach ($linkage in @('static', 'shared')) {
-            $shared = if ($linkage -eq 'shared') { 'ON' } else { 'OFF' }
-            $build = "c/build-$linkage"
-            cmake -S c -B $build -G Ninja `
-              -DCMAKE_BUILD_TYPE=Release `
-              -DPython3_EXECUTABLE="$((Get-Command python).Source)" `
-              -DCMAKE_TOOLCHAIN_FILE="$env:VCPKG_INSTALLATION_ROOT/scripts/buildsystems/vcpkg.cmake" `
-              -DVCPKG_TARGET_TRIPLET="$env:VCPKG_TRIPLET" `
-              -DBUILD_SHARED_LIBS=$shared -DGOTEL_BUILD_TESTS=ON -DGOTEL_WITH_SQLITE=ON -DGOTEL_WITH_GRPC=ON
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-            cmake --build $build --parallel 4
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-            ctest --test-dir $build --output-on-failure --parallel 4
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-            python scripts/package_release.py c `
-              --tag '${{ needs.validate.outputs.tag }}' `
-              --build $build `
-              --otlp-source "$build/.deps-cache/otlp_c-src" `
-              --nghttp2-source "$build/.deps-cache/gotel_nghttp2-src" `
-              --expected-arch '${{ matrix.arch }}' `
-              --linkage $linkage --output release-assets
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          }
-      - uses: actions/upload-artifact@v4
-        with:
-          name: release-c-${{ matrix.os }}-${{ matrix.arch }}
-          path: release-assets/*.zip
-          if-no-files-found: error
+    permissions:
+      contents: write
+    uses: zfogg/cxx-github-release-action/.github/workflows/release.yml@f7071bde42229b99bdd530f7a30842f1fba9af57
+    with:
+      build_script: scripts/release-ci.sh
+      release_tag: ${{ needs.validate.outputs.tag }}
+      artifact_prefix: release-c
+      publish: false
 
   typescript:
     needs: validate
