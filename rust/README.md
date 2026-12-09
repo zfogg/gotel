@@ -65,6 +65,17 @@ Disable default features to supply your own providers through
 default features and enable only `otlp` or `otlp-grpc`. The `sql` feature gates
 Sequel and SQL helpers. Database adapters enable it automatically.
 
+For an executable using the `process` feature, `process::Instrumentation`
+binds source-owned operation names and metric dimensions to the process
+runtime. Use its operation guard for explicit parents, its scoped measurement
+helper for synchronous work, and its event helper for timestamped structured
+logs correlated with the active span. The lazy instruments in
+`process::metrics` initialize after provider startup. The optional
+`process-metrics` feature registers uptime and supported operating-system CPU
+and peak memory measurements under caller-supplied instrument names.
+`propagation::inject_trace_context` with `http-headers` supports native
+HTTP clients and WebSocket upgrades that use `http::HeaderMap`.
+
 For an embedded host that resolves telemetry settings once, use `Application::otlp_with_delivery`
 with a `DeliveryConfig`. Set trace and log queue capacity, record count per export,
 and export interval independently. Unset options retain SDK environment defaults.

@@ -69,6 +69,19 @@ pub struct DeliveryConfig {
 
 #[cfg(feature = "otlp")]
 impl DeliveryConfig {
+    /// Apply an application timeout when no configured OTEL timeout is present.
+    /// An explicit timeout already in this delivery configuration is preserved.
+    pub fn with_default_request_timeout(mut self, timeout: Duration) -> Self {
+        if self.request_timeout.is_none()
+            && !crate::otlp_env::Signal::ALL
+                .iter()
+                .any(|signal| signal.has_setting("TIMEOUT"))
+        {
+            self.request_timeout = Some(timeout);
+        }
+        self
+    }
+
     pub(crate) fn validate(self) -> Result<(), crate::InitError> {
         if self.max_request_bytes == Some(0) {
             return Err("OpenTelemetry request byte limit must be positive".into());

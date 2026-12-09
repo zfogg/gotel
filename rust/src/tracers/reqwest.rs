@@ -7,11 +7,9 @@
 use super::observer::Observer;
 use crate::{Application, NamingError, Outcome};
 use opentelemetry::{
-    propagation::{Injector, TextMapPropagator},
     trace::{FutureExt, SpanKind, TraceContextExt},
     Context, KeyValue,
 };
-use opentelemetry_sdk::propagation::TraceContextPropagator;
 
 /// A clonable wrapper retaining the caller's reqwest client configuration.
 #[derive(Clone)]
@@ -64,8 +62,7 @@ impl Client {
             attributes,
             vec![KeyValue::new("http.request.method", method)],
         );
-        TraceContextPropagator::new()
-            .inject_context(op.context(), &mut Headers(request.headers_mut()));
+        crate::propagation::inject_trace_context(op.context(), request.headers_mut());
         let result = self
             .inner
             .execute(request)
@@ -91,16 +88,5 @@ impl Client {
             Err(_) => op.finish(Outcome::Error, Some("reqwest::Error")),
         }
         result
-    }
-}
-struct Headers<'a>(&'a mut reqwest::header::HeaderMap);
-impl Injector for Headers<'_> {
-    fn set(&mut self, key: &str, value: String) {
-        if let (Ok(key), Ok(value)) = (
-            reqwest::header::HeaderName::from_bytes(key.as_bytes()),
-            reqwest::header::HeaderValue::from_str(&value),
-        ) {
-            self.0.insert(key, value);
-        }
     }
 }

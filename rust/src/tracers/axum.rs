@@ -29,6 +29,17 @@ pub struct Tracer {
     observer: Observer,
 }
 impl Tracer {
+    /// Trace requests under the application's configured span namespace.
+    pub fn for_application(app: &Application) -> Result<Self, NamingError> {
+        Ok(Self {
+            observer: Observer::new(
+                app,
+                &app.span_name("http.server")?,
+                "http.server.request.duration",
+                "gotel.http.server.request.count",
+            )?,
+        })
+    }
     /// Use the supplied application's providers without changing globals.
     pub fn new(app: &Application) -> Result<Self, NamingError> {
         Ok(Self {

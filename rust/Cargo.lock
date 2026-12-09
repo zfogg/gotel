@@ -1037,7 +1037,9 @@ dependencies = [
  "duckdb",
  "futures",
  "futures-core",
+ "http",
  "http-body",
+ "libc",
  "opentelemetry",
  "opentelemetry-appender-tracing",
  "opentelemetry-http",
@@ -1063,6 +1065,7 @@ dependencies = [
  "tracing-subscriber",
  "ureq",
  "url",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
