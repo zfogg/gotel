@@ -93,7 +93,13 @@ impl Application {
         defaults: EndpointDefaults<'_>,
     ) -> Result<Self, InitError> {
         delivery.validate()?;
-        let names = Namer::new(config.service_name.clone())?;
+        let names = Namer::new(
+            config
+                .span_namespace
+                .as_ref()
+                .unwrap_or(&config.service_name)
+                .clone(),
+        )?;
         let ((http_traces, http_metrics, http_logs), payload) =
             http_exporters(&config, delivery, protocols, defaults)?;
         let driver = protocols

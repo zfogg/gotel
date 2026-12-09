@@ -159,8 +159,10 @@ impl Default for OtlpSignals {
 /// OTLP configuration. Exporters also honor the standard OTEL environment.
 #[cfg(feature = "otlp")]
 pub struct ApplicationConfig {
-    /// Source-owned service identity and operation prefix.
+    /// Source-owned service identity.
     pub service_name: String,
+    /// Optional application span namespace. Defaults to the service name.
+    pub span_namespace: Option<String>,
     /// Optional collector endpoint. HTTP appends signal paths and keeps the
     /// prefix. For gRPC this is the collector authority, including its port.
     pub endpoint: Option<String>,
@@ -178,6 +180,7 @@ impl ApplicationConfig {
     pub fn new(service_name: impl Into<String>) -> Self {
         Self {
             service_name: service_name.into(),
+            span_namespace: None,
             endpoint: None,
             resources: Vec::new(),
             bypass_proxy: false,
@@ -228,7 +231,13 @@ impl Application {
         }
         delivery.validate()?;
         let (exporters, payload) = http_exporters(&config, delivery, protocols, defaults)?;
-        let names = Namer::new(config.service_name.clone())?;
+        let names = Namer::new(
+            config
+                .span_namespace
+                .as_ref()
+                .unwrap_or(&config.service_name)
+                .clone(),
+        )?;
         let resource = telemetry_resource(config.service_name, config.resources);
         Ok(Self::with_otlp_exporters(
             names, resource, delivery, payload, exporters,

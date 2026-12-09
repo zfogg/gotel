@@ -32,6 +32,31 @@ fn fixture() -> (Application, InMemorySpanExporter) {
     .unwrap();
     (app, exporter)
 }
+
+#[test]
+fn qualified_and_nested_operations_keep_one_namespace_and_parentage() {
+    let (app, exporter) = fixture();
+    let parent = app
+        .operation(&Context::new(), "fixture.outer", SpanKind::Internal)
+        .unwrap();
+    let child = app
+        .operation(parent.context(), "inner", SpanKind::Internal)
+        .unwrap();
+    child.finish(Outcome::Success, None);
+    parent.finish(Outcome::Success, None);
+    let spans = exporter.get_finished_spans().unwrap();
+    let outer = spans
+        .iter()
+        .find(|span| span.name == "fixture.outer")
+        .unwrap();
+    let inner = spans
+        .iter()
+        .find(|span| span.name == "fixture.inner")
+        .unwrap();
+    use opentelemetry::trace::SpanContext;
+    let _: &SpanContext = &outer.span_context;
+    assert_eq!(inner.parent_span_id, outer.span_context.span_id());
+}
 #[cfg(feature = "sql")]
 fn attr<'a>(span: &'a SpanData, key: &str) -> &'a Value {
     &span
