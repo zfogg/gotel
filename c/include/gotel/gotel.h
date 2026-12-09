@@ -2,6 +2,7 @@
  * @brief Public Gotel OpenTelemetry lifecycle and instrumentation.
  */
 #pragma once
+#include <gotel/api.h>
 
 #include <otlp-c/otlp.h>
 #ifdef __cplusplus
@@ -100,33 +101,33 @@ typedef struct {
 /** Options are copied; exporter strings/resources are copied during create.
  * The operation catalog and its names must remain alive until destroy. No internal threads.
  * Stop and join all producers before drain/destroy. Tick/drain: one owner only. */
-otlp_status_t gotel_create(const gotel_options_t *options, gotel_host_t **output);
+GOTEL_API otlp_status_t gotel_create(const gotel_options_t *options, gotel_host_t **output);
 
 /** Destroy the host after all producers have stopped and telemetry has drained. */
-void gotel_destroy(gotel_host_t *host);
+GOTEL_API void gotel_destroy(gotel_host_t *host);
 
 /** Fixed catalogs bound cardinality. Record is thread-safe and allocates no memory;
  * tick/drain snapshot cumulative values. Counter values must be nonnegative.
  * Catalogs must remain alive until destroy. Histograms require sorted finite bounds. */
-otlp_status_t gotel_metric_record(gotel_host_t *host, size_t metric, double value);
+GOTEL_API otlp_status_t gotel_metric_record(gotel_host_t *host, size_t metric, double value);
 
 /** Poll the exporter, metrics and watchdog from the single tick owner. */
-otlp_status_t gotel_tick(gotel_host_t *host);
+GOTEL_API otlp_status_t gotel_tick(gotel_host_t *host);
 
 /** Drain pending telemetry from the single tick owner before destruction. */
-otlp_status_t gotel_drain(gotel_host_t *host);
+GOTEL_API otlp_status_t gotel_drain(gotel_host_t *host);
 
 /** Request cancellation of an in-progress exporter drain. */
-otlp_status_t gotel_shutdown(gotel_host_t *host);
+GOTEL_API otlp_status_t gotel_shutdown(gotel_host_t *host);
 
 /** Set the diagnostic logging callback and its context. */
-void gotel_set_logger(gotel_host_t *host, otlp_log_fn logger, void *context);
+GOTEL_API void gotel_set_logger(gotel_host_t *host, otlp_log_fn logger, void *context);
 
 /** Copy the current exporter statistics into stats. */
-otlp_status_t gotel_stats(gotel_host_t *host, otlp_exporter_stats_t *stats);
+GOTEL_API otlp_status_t gotel_stats(gotel_host_t *host, otlp_exporter_stats_t *stats);
 
 /** Parse the selected telemetry signal names into a signal bitmask. */
-otlp_status_t gotel_parse_signals(const char *text, unsigned *signals);
+GOTEL_API otlp_status_t gotel_parse_signals(const char *text, unsigned *signals);
 
 typedef struct {
   otlp_env_storage_t exporter;
@@ -137,11 +138,11 @@ typedef struct {
  * live through gotel_create; create copies exporter strings and resources.
  * A base URL keeps its path prefix and gains `/v1/<signal>`. Apply explicit
  * application overrides after this call. Empty environment values are unset. */
-otlp_status_t gotel_options_apply_env(gotel_options_t *options, gotel_env_storage_t *storage,
+GOTEL_API otlp_status_t gotel_options_apply_env(gotel_options_t *options, gotel_env_storage_t *storage,
                                       const char *default_base_endpoint);
 
 /** Set the base endpoint using caller-owned environment storage. */
-otlp_status_t gotel_options_set_endpoint(gotel_options_t *options, gotel_env_storage_t *storage,
+GOTEL_API otlp_status_t gotel_options_set_endpoint(gotel_options_t *options, gotel_env_storage_t *storage,
                                          const char *base_endpoint);
 
 typedef struct gotel_scope {
@@ -158,21 +159,21 @@ typedef struct gotel_scope {
 
 /** An explicit parent can cross a queue/thread boundary by value. NULL inherits
  * the current thread scope. Realtime roots sample independently of CLI spans. */
-void gotel_begin(gotel_host_t *host, gotel_scope_t *scope, size_t operation, const gotel_context_t *parent);
+GOTEL_API void gotel_begin(gotel_host_t *host, gotel_scope_t *scope, size_t operation, const gotel_context_t *parent);
 
 typedef enum { GOTEL_PARENT_INHERIT, GOTEL_PARENT_INDEPENDENT, GOTEL_PARENT_BOUNDED } gotel_parent_mode_t;
 
 /** Pure copied-context policy: INDEPENDENT returns an invalid root; BOUNDED
  * marks a valid parent realtime so every nested stage shares its one decision;
  * INHERIT returns the parent unchanged. No allocations, locks, or live pointers. */
-gotel_context_t gotel_operation_parent(gotel_context_t parent, gotel_parent_mode_t mode);
+GOTEL_API gotel_context_t gotel_operation_parent(gotel_context_t parent, gotel_parent_mode_t mode);
 
 /** Start a non-realtime retained observation. Sampled parents are inherited.
  * Dropped parents create bounded independent roots with explicit link metadata;
  * the original dropped scope is never mutated. Returns false if capped/invalid.
  * Cap is realtime_max_per_second, or 10/s when it is zero. Call gotel_end when
  * true. This is for errors discovered after head sampling, not retroactive sampling. */
-bool gotel_begin_retained(gotel_host_t *host, gotel_scope_t *scope, size_t operation, const gotel_context_t *parent);
+GOTEL_API bool gotel_begin_retained(gotel_host_t *host, gotel_scope_t *scope, size_t operation, const gotel_context_t *parent);
 
 typedef enum {
   GOTEL_OUTCOME_SUCCESS,
@@ -183,30 +184,30 @@ typedef enum {
 
 /** Set explicit completion without retaining error messages. ERROR updates
  * error metrics/status; cancellation and deferred work do not count as failures. */
-void gotel_outcome(gotel_scope_t *scope, gotel_outcome_t outcome, const char *error_type);
+GOTEL_API void gotel_outcome(gotel_scope_t *scope, gotel_outcome_t outcome, const char *error_type);
 
 /** Finish a scope and restore the previous thread-local scope. */
-void gotel_end(gotel_scope_t *scope);
+GOTEL_API void gotel_end(gotel_scope_t *scope);
 
 /** Cancel a scope without submitting its span to the exporter. */
-void gotel_cancel(gotel_scope_t *scope);
+GOTEL_API void gotel_cancel(gotel_scope_t *scope);
 
 /** Mark the current thread scope as failed. */
-void gotel_current_error(const char *type, const char *message);
+GOTEL_API void gotel_current_error(const char *type, const char *message);
 
 /** Mark the supplied scope as failed with an error type and message. */
-void gotel_error(gotel_scope_t *scope, const char *type, const char *message);
+GOTEL_API void gotel_error(gotel_scope_t *scope, const char *type, const char *message);
 
 /** Copy the current thread scope context, or an invalid context if absent. */
-gotel_context_t gotel_current_context(void);
+GOTEL_API gotel_context_t gotel_current_context(void);
 
 /** Copy the current thread scope metadata for later partial publication. */
-gotel_span_snapshot_t gotel_current_span_snapshot(void);
+GOTEL_API gotel_span_snapshot_t gotel_current_span_snapshot(void);
 
 /** Publishes an explicitly marked partial observation with the original IDs and
  * observation time as its end. A later normal completion may update that span.
  * No attributes are read from the live span on another thread. */
-otlp_status_t gotel_publish_span_snapshot(gotel_host_t *host, const gotel_span_snapshot_t *snapshot);
+GOTEL_API otlp_status_t gotel_publish_span_snapshot(gotel_host_t *host, const gotel_span_snapshot_t *snapshot);
 
 /** Owned, sanitized CLI metadata. Initialize a zeroed value, reuse argc/argv in
  * gotel_options_t, then attach it to the command scope. Both destinations copy
@@ -220,12 +221,12 @@ typedef struct {
 } gotel_command_args_t;
 
 /** Initialize owned command metadata with the default sanitization policy. */
-otlp_status_t gotel_command_args_init(gotel_command_args_t *args, const char *application_name,
+GOTEL_API otlp_status_t gotel_command_args_init(gotel_command_args_t *args, const char *application_name,
                                       const char *command_name, int argc, const char *const *argv);
 
 /** The default initializer sanitizes. With sanitize=false, init_ex copies argv
  * verbatim, including the executable path and option values. */
-otlp_status_t gotel_command_args_init_ex(gotel_command_args_t *args, const char *application_name,
+GOTEL_API otlp_status_t gotel_command_args_init_ex(gotel_command_args_t *args, const char *application_name,
                                          const char *command_name, int argc, const char *const *argv, bool sanitize);
 
 typedef enum {
@@ -264,29 +265,29 @@ typedef struct {
  * only a following non-option. -- ends flag processing. Attached short values
  * (-Ksecret) and long assignments (--key=secret) are supported. Sensitive short
  * options within clusters match conservatively; removal drops the whole token. */
-otlp_status_t gotel_command_args_init_policy(gotel_command_args_t *args, const char *application_name,
+GOTEL_API otlp_status_t gotel_command_args_init_policy(gotel_command_args_t *args, const char *application_name,
                                              const char *command_name, int argc, const char *const *argv,
                                              const gotel_command_policy_t *policy);
 
 /** Release the owned command metadata. */
-void gotel_command_args_destroy(gotel_command_args_t *args);
+GOTEL_API void gotel_command_args_destroy(gotel_command_args_t *args);
 
 /** Copy command metadata onto the command scope. */
-otlp_status_t gotel_command_args_set_span(gotel_scope_t *scope, const gotel_command_args_t *args);
+GOTEL_API otlp_status_t gotel_command_args_set_span(gotel_scope_t *scope, const gotel_command_args_t *args);
 
 /** Set a string attribute on the scope. */
-void gotel_attr_string(gotel_scope_t *scope, const char *key, const char *value);
+GOTEL_API void gotel_attr_string(gotel_scope_t *scope, const char *key, const char *value);
 
 /** Set an integer attribute on the scope. */
-void gotel_attr_int(gotel_scope_t *scope, const char *key, int64_t value);
+GOTEL_API void gotel_attr_int(gotel_scope_t *scope, const char *key, int64_t value);
 
 /** Explicit source metadata is available to adapters that already capture the
  * original call site. The old six-argument symbol remains for existing binaries. */
-void gotel_log_at(gotel_host_t *host, otlp_severity_t severity, const char *body, const char *file, int line,
+GOTEL_API void gotel_log_at(gotel_host_t *host, otlp_severity_t severity, const char *body, const char *file, int line,
                   const char *function);
 
 /** Emit a log with an explicit source location; see gotel_log_at. */
-void gotel_log(gotel_host_t *host, otlp_severity_t severity, const char *body, const char *file, int line,
+GOTEL_API void gotel_log(gotel_host_t *host, otlp_severity_t severity, const char *body, const char *file, int line,
                const char *function);
 
 /** Three arguments capture the call site in development builds. The legacy
@@ -318,11 +319,11 @@ void gotel_log(gotel_host_t *host, otlp_severity_t severity, const char *body, c
 /** Safe bounded HTTP naming. Returns overflow rather than truncating identities.
  * Client URL excludes userinfo/query/fragment and normalizes common ID segments.
  * Server target is a caller-supplied route template, never a raw request path. */
-otlp_status_t gotel_http_name(char *output, size_t capacity, const char *prefix, bool server, const char *method,
+GOTEL_API otlp_status_t gotel_http_name(char *output, size_t capacity, const char *prefix, bool server, const char *method,
                               const char *target);
 
 /** Attach HTTP method and response status attributes. */
-void gotel_http_attributes(gotel_scope_t *scope, const char *method, int status);
+GOTEL_API void gotel_http_attributes(gotel_scope_t *scope, const char *method, int status);
 
 #ifdef GOTEL_WITH_SQLITE
 #if 0 /* SQLite declarations moved to gotel/sqlite.h. */
@@ -341,7 +342,7 @@ typedef struct gotel_sqlite gotel_sqlite_t;
 
 typedef struct {
   const char *namespace_name;
-  sequel_options_t sql;
+  sequel_metadata_options_t sql;
   /** Optional unified-analysis policy, copied during attach. NULL preserves
    * legacy text/format policy and omits maps/bind descriptors. Non-NULL enables
    * caller-selected budgets, maps, descriptors and cancellation. SQLite dialect
@@ -357,45 +358,45 @@ typedef struct {
  * use; detach after statements finish and before close/host destruction.
  * Queries/prefix must remain alive through detach. Close automatically detaches.
  * No expanded SQL is read. */
-otlp_status_t gotel_sqlite_attach(gotel_host_t *host, sqlite3 *db, const char *prefix, const gotel_query_t *queries,
+GOTEL_API otlp_status_t gotel_sqlite_attach(gotel_host_t *host, sqlite3 *db, const char *prefix, const gotel_query_t *queries,
                                   size_t count, gotel_sqlite_t **out);
 
 /** Options are copied; namespace_name has the same lifetime as prefix/queries.
  * The adapter always uses SQLite quoting; other SQL consumers use sql.h. */
-otlp_status_t gotel_sqlite_attach_with_options(gotel_host_t *host, sqlite3 *db, const char *prefix,
+GOTEL_API otlp_status_t gotel_sqlite_attach_with_options(gotel_host_t *host, sqlite3 *db, const char *prefix,
                                                const gotel_query_t *queries, size_t count,
                                                const gotel_sqlite_options_t *options, gotel_sqlite_t **out);
 
 /** Attach using a catalog accessor. The catalog value is copied; its context
  * and strings remain caller-owned. Empty catalogs may use a NULL accessor. */
-otlp_status_t gotel_sqlite_attach_catalog_with_options(gotel_host_t *host, sqlite3 *db, const char *prefix,
+GOTEL_API otlp_status_t gotel_sqlite_attach_catalog_with_options(gotel_host_t *host, sqlite3 *db, const char *prefix,
                                                        const gotel_query_catalog_t *catalog,
                                                        const gotel_sqlite_options_t *options, gotel_sqlite_t **out);
 
 /** Release the SQLite trace attachment after its statements finish. */
-void gotel_sqlite_detach(gotel_sqlite_t *attachment);
+GOTEL_API void gotel_sqlite_detach(gotel_sqlite_t *attachment);
 
 /** Prepare with attached naming/privacy options. Success emits no prepare span:
  * only PROFILE traces execution. Failure records safe SQL metadata and code,
  * never sqlite3_errmsg. NULL attachment returns SQLITE_MISUSE. */
-int gotel_sqlite_prepare(gotel_sqlite_t *attachment, const char *sql, sqlite3_stmt **statement);
+GOTEL_API int gotel_sqlite_prepare(gotel_sqlite_t *attachment, const char *sql, sqlite3_stmt **statement);
 
 /** sqlite3_prepare_v2-compatible byte bound and tail semantics. */
-int gotel_sqlite_prepare_v2(gotel_sqlite_t *attachment, const char *sql, int bytes, sqlite3_stmt **statement,
+GOTEL_API int gotel_sqlite_prepare_v2(gotel_sqlite_t *attachment, const char *sql, int bytes, sqlite3_stmt **statement,
                             const char **tail);
 
 /** sqlite3_prepare_v3-compatible flags, byte bound and tail semantics. */
-int gotel_sqlite_prepare_v3(gotel_sqlite_t *attachment, const char *sql, int bytes, unsigned flags,
+GOTEL_API int gotel_sqlite_prepare_v3(gotel_sqlite_t *attachment, const char *sql, int bytes, unsigned flags,
                             sqlite3_stmt **statement, const char **tail);
 
 /** Look up the connection attachment; unattached connections call SQLite directly.
  * Caller must serialize attach/detach/close with use of that connection, as with
  * the attachment APIs. Lookup allocates no memory. CLOSE removes the attachment.
  * This wrapper leaves sqlite3_trace_v2's existing callback untouched. */
-int gotel_sqlite_prepare_db(sqlite3 *db, const char *sql, sqlite3_stmt **statement);
+GOTEL_API int gotel_sqlite_prepare_db(sqlite3 *db, const char *sql, sqlite3_stmt **statement);
 
 /** Find the matching query in the caller-owned catalog, or return NULL. */
-const gotel_query_t *gotel_query_find(const gotel_query_t *queries, size_t count, const char *sql);
+GOTEL_API const gotel_query_t *gotel_query_find(const gotel_query_t *queries, size_t count, const char *sql);
 
 #endif
 #endif

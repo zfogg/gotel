@@ -3,6 +3,7 @@ import subprocess
 import sys
 
 import pytest
+from opentelemetry.instrumentation.logging.handler import LoggingHandler
 from opentelemetry.sdk._logs.export import InMemoryLogRecordExporter
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 
@@ -11,7 +12,6 @@ from gotel.otelhost import Config, start
 
 
 def test_traces_logs_flush_shutdown():
-    from opentelemetry.sdk._logs import LoggingHandler
 
     traces = InMemorySpanExporter()
     logs = InMemoryLogRecordExporter()

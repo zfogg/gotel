@@ -1,3 +1,4 @@
+#include <gotel/sqlite.h>
 #include <gotel/testing.h>
 #include <stdio.h>
 #include <string.h>

@@ -6,16 +6,23 @@ else()
 endif()
 
 add_library(gotel::gotel ALIAS gotel)
+target_compile_definitions(gotel PRIVATE "$<$<CONFIG:Debug>:DEBUG_MEMORY>")
 target_compile_features(gotel PUBLIC c_std_23)
 set_target_properties(gotel PROPERTIES
   POSITION_INDEPENDENT_CODE ON
-  WINDOWS_EXPORT_ALL_SYMBOLS ON
   VERSION ${PROJECT_VERSION}
   SOVERSION 0.8
 )
-if(BUILD_SHARED_LIBS AND UNIX)
-  # otlp-c invokes gotel's TLS adapter across the shared-library boundary.
-  set_target_properties(gotel PROPERTIES C_VISIBILITY_PRESET default)
+
+cmake_utils_set_explicit_api(gotel)
+get_target_property(_api_type gotel TYPE)
+if(_api_type STREQUAL "SHARED_LIBRARY")
+  target_compile_definitions(gotel PRIVATE GOTEL_BUILDING_DLL)
+  if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    target_link_options(gotel PRIVATE "LINKER:--exclude-libs,ALL")
+  endif()
+else()
+  target_compile_definitions(gotel PUBLIC GOTEL_STATIC)
 endif()
 target_compile_definitions(gotel PRIVATE GOTEL_VERSION="${PROJECT_VERSION}")
 target_link_libraries(gotel PRIVATE ${GOTEL_UTF8PROC_TARGET} ${GOTEL_PCRE2_TARGET})
@@ -73,6 +80,19 @@ if(GOTEL_BUILD_CXX)
   endif()
   add_library(gotel_cxx cxx.cpp)
   add_library(gotel::cxx ALIAS gotel_cxx)
+  target_compile_definitions(gotel_cxx PRIVATE "$<$<CONFIG:Debug>:DEBUG_MEMORY>")
+
+cmake_utils_set_explicit_api(gotel_cxx)
+get_target_property(_api_type gotel_cxx TYPE)
+if(_api_type STREQUAL "SHARED_LIBRARY")
+  target_compile_definitions(gotel_cxx PRIVATE GOTEL_CXX_BUILDING_DLL)
+  if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    target_link_options(gotel_cxx PRIVATE "LINKER:--exclude-libs,ALL")
+  endif()
+else()
+  target_compile_definitions(gotel_cxx PUBLIC GOTEL_CXX_STATIC)
+endif()
+
   set_target_properties(gotel_cxx PROPERTIES CXX_STANDARD ${GOTEL_CXX_STANDARD} CXX_STANDARD_REQUIRED YES CXX_EXTENSIONS NO POSITION_INDEPENDENT_CODE ON)
   target_include_directories(gotel_cxx PUBLIC
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/cxx/include>

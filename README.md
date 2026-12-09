@@ -320,7 +320,7 @@ the host on shutdown. The catalog bounds metric cardinality; unsampled calls
 still contribute to operation metrics. A copied context can cross a worker
 queue and become a child span without sharing a live mutable scope.
 
-For SQL, [`sequel_inspect`](https://github.com/zfogg/sequel/blob/main/include/sequel.h) returns sanitized
+For SQL, [`sequel_metadata`](https://github.com/zfogg/sequel/blob/main/include/sequel.h) returns sanitized
 text, a structural summary, the outer operation, truncation status, and the
 number of nonempty top-level statements. `sequel_sanitize` exposes the same
 scanner with a caller-sized output buffer:
@@ -328,9 +328,9 @@ scanner with a caller-sized output buffer:
 ```c
 #include <sequel.h>
 
-sequel_options_t policy = {.dialect = SEQUEL_POSTGRESQL};
+sequel_metadata_options_t policy = {.dialect = SEQUEL_POSTGRESQL};
 sequel_metadata_t query;
-if (sequel_inspect("SELECT * FROM items WHERE id=$1; UPDATE audit SET seen=true",
+if (sequel_metadata("SELECT * FROM items WHERE id=$1; UPDATE audit SET seen=true",
                       &policy, &query) == SEQUEL_OK) {
   /* query.statement_count is 2; query.text contains no bind values. */
 }
@@ -454,7 +454,7 @@ its uv and pnpm manifests and lockfiles together. See the
 ## SQL extraction into sequel
 
 SQL processing now lives in [sequel](https://github.com/zfogg/sequel). C consumers
-include `<sequel.h>` and call `sequel_inspect`, `sequel_sanitize`, or
+include `<sequel.h>` and call `sequel_metadata`, `sequel_sanitize`, or
 `sequel_format`, checking `SEQUEL_OK`. Go callers import
 `github.com/zfogg/sequel/go`; Python callers import `sequel`. Processing wrappers
 were removed from gotel. Gotel retains database span naming, telemetry metadata,
