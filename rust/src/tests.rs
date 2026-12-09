@@ -324,7 +324,7 @@ fn async_poll_context_is_scoped_and_dropped_futures_are_cancelled() {
         a.finish(Outcome::Success, None);
         b.finish(Outcome::Success, None);
     };
-    let mut joined = Box::pin(joined);
+    let mut joined = std::pin::pin!(joined);
     while joined.as_mut().poll(&mut cx).is_pending() {}
     assert!(!Context::current().span().span_context().is_valid());
 }

@@ -215,6 +215,60 @@ fn sends_all_signals_and_preserves_remote_parent_without_a_host_runtime() {
 }
 
 #[test]
+fn drains_completed_and_panicking_operations_after_the_producer_exits() {
+    use opentelemetry_proto::tonic::{common::v1::any_value::Value, trace::v1::status};
+
+    let collector = TestCollector::start(None);
+    let mut config = ApplicationConfig::new("panicking-producer");
+    config.endpoint = Some(collector.endpoint.clone());
+    let app = Application::otlp_grpc(config, DeliveryConfig::default()).unwrap();
+    thread::scope(|scope| {
+        let producer = scope.spawn(|| {
+            let context = opentelemetry::Context::new();
+            app.operation(&context, "completed", SpanKind::Internal)
+                .unwrap()
+                .finish(Outcome::Success, None);
+            let _operation = app
+                .operation(&context, "unwinding", SpanKind::Internal)
+                .unwrap();
+            panic!("test panic payload");
+        });
+        assert!(producer.join().is_err());
+    });
+
+    app.begin_shutdown()
+        .unwrap()
+        .wait(Duration::from_secs(10))
+        .unwrap();
+    let mut spans = Vec::new();
+    for exported in collector.stop().try_iter() {
+        if let Received::Trace(batch) = exported {
+            for resource in batch.resource_spans {
+                for scope in resource.scope_spans {
+                    spans.extend(scope.spans);
+                }
+            }
+        }
+    }
+    assert_eq!(spans.len(), 2);
+    assert_eq!(spans[0].name, "panicking-producer.completed");
+    let failed = &spans[1];
+    assert_eq!(failed.name, "panicking-producer.unwinding");
+    let status = failed.status.as_ref().unwrap();
+    assert_eq!(status.code, status::StatusCode::Error as i32);
+    assert!(status.message.is_empty());
+    let error_type = failed
+        .attributes
+        .iter()
+        .find(|field| field.key == "error.type")
+        .unwrap();
+    assert_eq!(
+        error_type.value.as_ref().unwrap().value,
+        Some(Value::StringValue("panic".into()))
+    );
+}
+
+#[test]
 fn exports_only_the_signals_selected_by_the_host() {
     let collector = TestCollector::start(None);
     for (traces, metrics, logs) in [
