@@ -142,6 +142,7 @@ otlp_status_t gotel_protocol_configure(gotel_host_t *h) {
       if (status != OTLP_OK || strcmp(url.path, "/"))
         return OTLP_ERR_INVALID_ARGUMENT;
       strcpy(url.path, paths[i]);
+      url.grpc = 1;
       h->exporter->sig[i].url = url;
     }
     return OTLP_OK;

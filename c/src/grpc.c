@@ -235,6 +235,19 @@ otlp_status_t otlp_http_request_start_with_socket(otlp_http_request_t **out, con
   if (!out || !url || (!body && len) || (!headers && count))
     return OTLP_ERR_NULL;
   *out = NULL;
+  if (!url->grpc) {
+    otlp_http_request_t *wrapper = calloc(1, sizeof(*wrapper));
+    if (!wrapper)
+      return OTLP_ERR_NOMEM;
+    otlp_status_t result = gotel_http1_request_start_with_socket(
+        &wrapper->http1, url, agent, headers, count, body, len, connect_ms, read_ms, socket);
+    if (result != OTLP_OK) {
+      free(wrapper);
+      return result;
+    }
+    *out = wrapper;
+    return OTLP_OK;
+  }
   otlp_http_request_t *r = calloc(1, sizeof(*r));
   if (!r)
     return OTLP_ERR_NOMEM;
