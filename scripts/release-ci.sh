@@ -19,9 +19,9 @@ if [[ "$os" == windows ]]; then
   exit $?
 fi
 osx_args=()
-compiler=clang
+compiler=clang-23
 if [[ "$os" == macos ]]; then
-  compiler="$(xcrun --find clang)"
+  compiler="$(brew --prefix llvm)/bin/clang"
   export OPENSSL_ROOT_DIR="$(brew --prefix openssl@3)"
   osx_args=(-DCMAKE_OSX_DEPLOYMENT_TARGET=14.0)
 fi
