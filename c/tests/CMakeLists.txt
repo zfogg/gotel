@@ -1,3 +1,11 @@
+# Test assertions include calls that initialize the fixtures. Keep them active in
+# release builds as well as debug builds.
+if(MSVC)
+  add_compile_options(/UNDEBUG)
+else()
+  add_compile_options(-UNDEBUG)
+endif()
+
 add_library(gotel-testing STATIC ${PROJECT_SOURCE_DIR}/src/testing.c)
 add_library(gotel::testing ALIAS gotel-testing)
 target_link_libraries(gotel-testing PUBLIC gotel::gotel)
