@@ -29,7 +29,7 @@ for linkage in static shared; do
   shared=OFF
   if [[ "$linkage" == shared ]]; then shared=ON; fi
   cmake -S c -B "c/build-$linkage" -G Ninja \
-    -DCMAKE_C_COMPILER="$compiler" -DCMAKE_BUILD_TYPE=Release \
+    -DCMAKE_C_COMPILER="$compiler" -DCMAKE_CXX_COMPILER="${compiler}++" -DCMAKE_BUILD_TYPE=Release \
     -DPython3_EXECUTABLE="$(command -v python)" \
     -DCMAKE_C_EXTENSIONS=OFF -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
     -DBUILD_SHARED_LIBS="$shared" \
