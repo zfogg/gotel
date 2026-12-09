@@ -10,11 +10,18 @@ mod application;
 mod delivery;
 #[cfg(feature = "otlp-grpc")]
 mod grpc;
+pub mod metrics;
 mod naming;
 mod operation;
+#[cfg(feature = "otlp")]
+mod otlp_env;
 mod outcome;
 #[cfg(feature = "otlp")]
 mod payload;
+#[cfg(feature = "process")]
+pub mod process;
+/// W3C trace context carriers.
+pub mod propagation;
 #[cfg(feature = "sql")]
 mod sql;
 mod trace_context;

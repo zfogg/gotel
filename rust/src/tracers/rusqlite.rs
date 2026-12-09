@@ -1,4 +1,4 @@
-//! rusqlite 0.32 execute, batch and typed single-row instrumentation.
+//! rusqlite 0.43 execute, batch and typed single-row instrumentation.
 //!
 //! Parameter objects and row callbacks are passed directly to rusqlite. Native
 //! errors are returned intact. Wrap `&*transaction` to keep native transaction

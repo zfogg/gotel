@@ -12,13 +12,17 @@ readme = "README.md"
 default = ["otlp", "sql"]
 sql = ["dep:sequel", "dep:serde_json"]
 otlp = ["dep:async-trait", "dep:opentelemetry-http", "dep:opentelemetry-otlp", "dep:opentelemetry-proto", "dep:prost", "dep:reqwest"]
-otlp-grpc = ["otlp", "dep:tokio", "opentelemetry-otlp/grpc-tonic", "opentelemetry-otlp/tls-aws-lc", "opentelemetry-otlp/tls-roots"]
+otlp-grpc = ["otlp", "dep:tokio", "opentelemetry-otlp/grpc-tonic", "opentelemetry-otlp/tls-aws-lc", "opentelemetry-otlp/tls-roots", "opentelemetry-otlp/tls-webpki-roots", "opentelemetry-otlp/gzip-tonic", "opentelemetry-otlp/zstd-tonic", "dep:tonic"]
+process = ["otlp"]
 http-reqwest = ["dep:reqwest"]
+http-ureq = ["dep:ureq"]
+tracing = ["dep:tracing", "dep:tracing-opentelemetry", "dep:tracing-subscriber", "dep:opentelemetry-appender-tracing"]
 http-axum = ["dep:axum", "dep:http-body", "dep:pin-project-lite"]
 db-sqlx = ["sql", "dep:sqlx", "dep:futures-core", "dep:pin-project-lite"]
 db-rusqlite = ["sql", "dep:rusqlite"]
 db-duckdb = ["sql", "dep:duckdb"]
 db-clickhouse = ["sql", "dep:clickhouse", "dep:serde"]
+db-sqlx-09 = ["sql", "dep:sqlx09"]
 redis = ["dep:redis"]
 
 [dependencies]
@@ -29,15 +33,21 @@ prost = { version = "0.14", optional = true }
 sequel = { git = "https://github.com/zfogg/sequel", rev = "b1928bab2fc364ca5999bdb90ae2df25618c1621", version = "0.2.5", optional = true }
 opentelemetry = { version = "0.33.1", features = ["trace", "metrics", "logs"] }
 opentelemetry_sdk = { version = "0.33.1", features = ["trace", "metrics", "logs"] }
-opentelemetry-otlp = { version = "0.33.1", default-features = false, features = ["trace", "metrics", "logs", "http-proto", "reqwest-blocking-client", "reqwest-rustls"], optional = true }
+opentelemetry-otlp = { version = "0.33.1", default-features = false, features = ["trace", "metrics", "logs", "http-proto", "http-json", "gzip-http", "zstd-http", "reqwest-blocking-client", "reqwest-rustls"], optional = true }
 serde_json = { version = "1", optional = true }
 url = "2"
 reqwest = { version = "0.13.1", default-features = false, features = ["blocking", "rustls"], optional = true }
 axum = { version = "0.8.9", default-features = false, features = ["matched-path"], optional = true }
+ureq = { version = "3.6.0", default-features = false, optional = true }
+tracing = { version = "0.1", default-features = false, features = ["std"], optional = true }
+tracing-opentelemetry = { version = "0.34.0", default-features = false, optional = true }
+tracing-subscriber = { version = "0.3", default-features = false, features = ["registry", "std"], optional = true }
+opentelemetry-appender-tracing = { version = "0.33.1", default-features = false, optional = true }
 http-body = { version = "1", optional = true }
 pin-project-lite = { version = "0.2", optional = true }
 sqlx = { version = "0.8.6", default-features = false, optional = true }
-rusqlite = { version = "0.32.1", default-features = false, features = ["bundled"], optional = true }
+sqlx09 = { package = "sqlx", version = "0.9.1", default-features = false, optional = true }
+rusqlite = { version = "0.43.0", default-features = false, features = ["bundled"], optional = true }
 duckdb = { version = "1.20000.1", optional = true }
 clickhouse = { version = "0.15.3", default-features = false, optional = true }
 serde = { version = "1", features = ["derive"], optional = true }
@@ -45,15 +55,18 @@ redis = { version = "1.8.0", default-features = false, features = ["aio", "tokio
 futures-core = { version = "0.3", optional = true }
 tokio = { version = "1", features = ["rt-multi-thread", "net", "time"], optional = true }
 
+tonic = { version = "0.14.1", default-features = false, features = ["transport", "tls-aws-lc", "tls-webpki-roots"], optional = true }
+
 [dev-dependencies]
+serde_json = "1"
 opentelemetry_sdk = { version = "0.33.1", features = ["testing"] }
 futures = "0.3"
 opentelemetry-proto = { version = "0.33.1", features = ["gen-tonic-messages"] }
 prost = "0.14"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "time", "sync"] }
 tokio-stream = { version = "0.1", features = ["net"] }
-tonic = { version = "0.14", features = ["transport"] }
+tonic = { version = "0.14", features = ["transport", "gzip"] }
 tower = { version = "0.5", features = ["util"] }
-sqlx = { version = "0.8.6", default-features = false, features = ["sqlite", "runtime-tokio"] }
+sqlx09 = { package = "sqlx", version = "0.9.1", default-features = false, features = ["sqlite", "runtime-tokio"] }
 axum = { version = "0.8.9", default-features = false, features = ["matched-path", "http1", "tokio"] }
 clickhouse = { version = "0.15.3", default-features = false, features = ["test-util"] }

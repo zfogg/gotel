@@ -240,8 +240,10 @@ jobs:
         with:
           components: rustfmt, clippy
       - run: cargo fmt --manifest-path rust/Cargo.toml --check
+      - run: cargo fmt --manifest-path rust/compat/sqlx08/Cargo.toml --check
       - run: cargo test --manifest-path rust/Cargo.toml --locked --all-features
       - run: cargo test --manifest-path rust/Cargo.toml --locked --no-default-features
+      - run: cargo test --manifest-path rust/compat/sqlx08/Cargo.toml --locked
       - run: cargo clippy --manifest-path rust/Cargo.toml --locked --all-targets --all-features -- -D warnings
       - run: cargo doc --manifest-path rust/Cargo.toml --locked --no-deps --all-features
       - name: Package Rust sources and installation guide

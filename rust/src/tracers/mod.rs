@@ -37,6 +37,8 @@ pub mod reqwest;
 pub mod rusqlite;
 #[cfg(feature = "db-sqlx")]
 pub mod sqlx;
+#[cfg(feature = "db-sqlx-09")]
+pub mod sqlx09;
 #[cfg(all(
     test,
     any(
@@ -45,16 +47,25 @@ pub mod sqlx;
         feature = "db-rusqlite",
         feature = "db-duckdb",
         feature = "db-clickhouse",
-        feature = "db-sqlx",
+        feature = "db-sqlx-09",
         feature = "redis"
     )
 ))]
 mod tests;
+#[cfg(feature = "tracing")]
+pub mod tracing;
+#[cfg(feature = "http-ureq")]
+pub mod ureq;
 
-#[cfg(any(feature = "http-axum", feature = "http-reqwest", feature = "redis"))]
+#[cfg(any(
+    feature = "http-axum",
+    feature = "http-reqwest",
+    feature = "http-ureq",
+    feature = "redis"
+))]
 mod observer;
 
-#[cfg(any(feature = "http-axum", feature = "http-reqwest"))]
+#[cfg(any(feature = "http-axum", feature = "http-reqwest", feature = "http-ureq"))]
 fn method(method: &str) -> &'static str {
     match method {
         "GET" => "GET",

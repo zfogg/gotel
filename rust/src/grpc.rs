@@ -1,8 +1,9 @@
 use crate::{
     application::{http_exporters, telemetry_resource, OtlpExporters},
-    Application, ApplicationConfig, DeliveryConfig, InitError, Namer, OtlpSignals,
+    otlp_env::{EndpointDefaults, Signal},
+    Application, ApplicationConfig, DeliveryConfig, InitError, Namer,
 };
-use opentelemetry_otlp::WithExportConfig;
+use opentelemetry_otlp::{Protocol, WithExportConfig, WithTonicConfig};
 use opentelemetry_sdk::{
     error::OTelSdkResult,
     logs::{LogBatch, LogExporter},
@@ -46,14 +47,6 @@ impl OtlpTransports {
             logs: transport,
         }
     }
-
-    fn signals(self, enabled: OtlpSignals, transport: OtlpTransport) -> OtlpSignals {
-        OtlpSignals {
-            traces: enabled.traces && self.traces == transport,
-            metrics: enabled.metrics && self.metrics == transport,
-            logs: enabled.logs && self.logs == transport,
-        }
-    }
 }
 
 impl Application {
@@ -81,19 +74,41 @@ impl Application {
         delivery: DeliveryConfig,
         transports: OtlpTransports,
     ) -> Result<Self, InitError> {
+        let requested = [transports.traces, transports.metrics, transports.logs];
+        let protocols = std::array::from_fn(|index| {
+            Signal::ALL[index]
+                .enabled(&config, false)
+                .then(|| match requested[index] {
+                    OtlpTransport::HttpProtobuf => Protocol::HttpBinary,
+                    OtlpTransport::Grpc => Protocol::Grpc,
+                })
+        });
+        Self::otlp_mixed(config, delivery, protocols, EndpointDefaults::default())
+    }
+
+    pub(crate) fn otlp_mixed(
+        config: ApplicationConfig,
+        delivery: DeliveryConfig,
+        protocols: [Option<Protocol>; 3],
+        defaults: EndpointDefaults<'_>,
+    ) -> Result<Self, InitError> {
         delivery.validate()?;
         let names = Namer::new(config.service_name.clone())?;
-        let http_signals = transports.signals(config.signals, OtlpTransport::HttpProtobuf);
-        let grpc_signals = transports.signals(config.signals, OtlpTransport::Grpc);
         let ((http_traces, http_metrics, http_logs), payload) =
-            http_exporters(&config, delivery, http_signals)?;
-        let driver = grpc_signals
-            .any()
+            http_exporters(&config, delivery, protocols, defaults)?;
+        let driver = protocols
+            .contains(&Some(Protocol::Grpc))
             .then(Driver::new)
             .transpose()?
             .map(Arc::new);
         let (grpc_traces, grpc_metrics, grpc_logs) = match driver.as_deref() {
-            Some(driver) => grpc_exporters(&config, delivery, grpc_signals, driver)?,
+            Some(driver) => grpc_exporters(
+                &config,
+                delivery,
+                protocols,
+                defaults.for_protocol(Protocol::Grpc),
+                driver,
+            )?,
             None => OtlpExporters::default(),
         };
         let resource = telemetry_resource(config.service_name, config.resources);
@@ -114,27 +129,39 @@ impl Application {
 fn grpc_exporters(
     config: &ApplicationConfig,
     delivery: DeliveryConfig,
-    signals: OtlpSignals,
+    protocols: [Option<Protocol>; 3],
+    default_endpoint: Option<&str>,
     driver: &Driver,
 ) -> Result<OtlpExporters, InitError> {
     let _entered = driver.handle().enter();
-    let mut traces = opentelemetry_otlp::SpanExporter::builder().with_tonic();
-    let mut metrics = opentelemetry_otlp::MetricExporter::builder().with_tonic();
-    let mut logs = opentelemetry_otlp::LogExporter::builder().with_tonic();
-    if let Some(endpoint) = &config.endpoint {
-        traces = traces.with_endpoint(endpoint.clone());
-        metrics = metrics.with_endpoint(endpoint.clone());
-        logs = logs.with_endpoint(endpoint.clone());
+    macro_rules! exporter {
+        ($signal:ident, $protocol:expr, $exporter:ident) => {{
+            if $protocol == Some(Protocol::Grpc) {
+                let signal = Signal::$signal;
+                let endpoint = signal.grpc_endpoint(
+                    signal.endpoint_override(config.endpoint.as_deref(), default_endpoint),
+                );
+                let mut builder = opentelemetry_otlp::$exporter::builder().with_tonic();
+                if let Some(tls) = signal.grpc_tls(endpoint.as_deref())? {
+                    builder = builder.with_tls_config(tls);
+                }
+                if let Some(endpoint) = endpoint {
+                    builder = builder.with_endpoint(endpoint);
+                }
+                if let Some(timeout) = delivery.request_timeout {
+                    builder = builder.with_timeout(timeout);
+                }
+                Some(builder.build()?)
+            } else {
+                None
+            }
+        }};
     }
-    if let Some(timeout) = delivery.request_timeout {
-        traces = traces.with_timeout(timeout);
-        metrics = metrics.with_timeout(timeout);
-        logs = logs.with_timeout(timeout);
-    }
+    let [traces, metrics, logs] = protocols;
     Ok((
-        signals.traces.then(|| traces.build()).transpose()?,
-        signals.metrics.then(|| metrics.build()).transpose()?,
-        signals.logs.then(|| logs.build()).transpose()?,
+        exporter!(Traces, traces, SpanExporter),
+        exporter!(Metrics, metrics, MetricExporter),
+        exporter!(Logs, logs, LogExporter),
     ))
 }
 

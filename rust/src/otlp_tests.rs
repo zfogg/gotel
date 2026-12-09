@@ -1,4 +1,4 @@
-//! Exercise the real HTTP/protobuf exporters against a local collector.
+//! Exercise real OTLP exporters against local collectors.
 use super::*;
 use opentelemetry::{
     logs::{LogRecord, Logger, LoggerProvider},
@@ -284,4 +284,300 @@ fn rejects_invalid_export_limits_before_creating_workers() {
         panic!("invalid settings started telemetry workers");
     };
     assert!(error.to_string().contains("trace batch limits"));
+}
+
+#[cfg(all(feature = "process", feature = "otlp-grpc"))]
+fn read_http_request(stream: &mut std::net::TcpStream) -> (String, Vec<u8>) {
+    stream.set_nonblocking(false).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let mut header = Vec::new();
+    while !header.ends_with(b"\r\n\r\n") {
+        assert!(header.len() < 65536);
+        let mut byte = [0];
+        stream.read_exact(&mut byte).unwrap();
+        header.push(byte[0]);
+    }
+    let header = String::from_utf8(header).unwrap();
+    let length: usize = header
+        .lines()
+        .find_map(|line| {
+            let (name, value) = line.split_once(':')?;
+            name.eq_ignore_ascii_case("content-length")
+                .then(|| value.trim().parse().unwrap())
+        })
+        .unwrap();
+    assert!(length <= 8 * 1024 * 1024);
+    let mut body = vec![0; length];
+    stream.read_exact(&mut body).unwrap();
+    (header, body)
+}
+
+#[cfg(feature = "process")]
+#[test]
+#[ignore = "invoked in a subprocess with a controlled OTLP environment"]
+fn env_export_worker() {
+    let config = ApplicationConfig::new("env-export-test");
+    if std::env::var_os("GOTEL_TEST_NO_EXPORT").is_some() {
+        let runtime =
+            process::Runtime::start_with_default_endpoint(config, "invalid-endpoint").unwrap();
+        assert!(runtime.is_none());
+        assert!(process::application().is_none());
+        return;
+    }
+    let http_default = std::env::var("GOTEL_TEST_HTTP_FALLBACK");
+    let grpc_default = std::env::var("GOTEL_TEST_GRPC_FALLBACK");
+    let runtime = match (http_default, grpc_default) {
+        (Ok(http), Ok(grpc)) => process::Runtime::start_with_transport_defaults(
+            config,
+            DeliveryConfig::default(),
+            &http,
+            &grpc,
+        ),
+        _ => process::Runtime::start(config),
+    }
+    .unwrap()
+    .unwrap();
+    process::Span::start("test.operation").finish("ok", None);
+    process::meter("test")
+        .unwrap()
+        .f64_histogram("test.histogram")
+        .build()
+        .record(42.0, &[]);
+    let logger = process::application()
+        .unwrap()
+        .logger_provider()
+        .logger("test");
+    let mut record = logger.create_log_record();
+    record.set_body("test.log".into());
+    logger.emit(record);
+    assert!(runtime.shutdown(Duration::from_secs(10)));
+}
+
+#[cfg(feature = "process")]
+fn env_export_child() -> std::process::Command {
+    let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+    for (key, _) in std::env::vars_os() {
+        let normalized = key.to_string_lossy().to_ascii_uppercase();
+        if normalized.starts_with("OTEL_")
+            || normalized.starts_with("GOTEL_TEST_")
+            || matches!(
+                normalized.as_str(),
+                "HTTP_PROXY" | "HTTPS_PROXY" | "ALL_PROXY" | "NO_PROXY"
+            )
+        {
+            child.env_remove(key);
+        }
+    }
+    child.args([
+        "--exact",
+        "otlp_tests::env_export_worker",
+        "--ignored",
+        "--nocapture",
+    ]);
+    child
+}
+
+#[cfg(feature = "process")]
+#[test]
+fn disabled_process_export_skips_invalid_collector_config() {
+    let all_none = [
+        ("OTEL_TRACES_EXPORTER", "none"),
+        ("OTEL_METRICS_EXPORTER", "none"),
+        ("OTEL_LOGS_EXPORTER", "none"),
+    ];
+    let sdk_disabled = [("OTEL_SDK_DISABLED", "true")];
+    for disable in [all_none.as_slice(), sdk_disabled.as_slice()] {
+        let output = env_export_child()
+            .envs(disable.iter().copied())
+            .env("GOTEL_TEST_NO_EXPORT", "1")
+            .env("OTEL_EXPORTER_OTLP_PROTOCOL", "invalid-protocol")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+}
+
+#[cfg(all(feature = "process", feature = "otlp-grpc"))]
+#[derive(Clone, Copy)]
+enum EndpointSelection {
+    TransportDefaults,
+    SharedGrpc,
+    SharedHttp,
+}
+
+#[cfg(all(feature = "process", feature = "otlp-grpc"))]
+#[tokio::test]
+async fn env_selects_independent_http_json_and_grpc_pipelines() {
+    verify_mixed_endpoints(EndpointSelection::TransportDefaults).await;
+}
+
+#[cfg(all(feature = "process", feature = "otlp-grpc"))]
+#[tokio::test]
+async fn env_endpoints_override_protocol_defaults_and_signal_overrides_shared() {
+    verify_mixed_endpoints(EndpointSelection::SharedGrpc).await;
+    verify_mixed_endpoints(EndpointSelection::SharedHttp).await;
+}
+
+#[cfg(all(feature = "process", feature = "otlp-grpc"))]
+async fn verify_mixed_endpoints(selection: EndpointSelection) {
+    use opentelemetry_proto::tonic::collector::metrics::v1::{
+        metrics_service_server::{MetricsService, MetricsServiceServer},
+        ExportMetricsServiceRequest, ExportMetricsServiceResponse,
+    };
+    use opentelemetry_proto::tonic::metrics::v1::{metric, AggregationTemporality};
+    use tonic::{Request, Response, Status};
+
+    struct Collector(tokio::sync::mpsc::UnboundedSender<ExportMetricsServiceRequest>);
+    #[tonic::async_trait]
+    impl MetricsService for Collector {
+        async fn export(
+            &self,
+            request: Request<ExportMetricsServiceRequest>,
+        ) -> Result<Response<ExportMetricsServiceResponse>, Status> {
+            assert_eq!(request.metadata().get("x-scope").unwrap(), "generic");
+            self.0.send(request.into_inner()).unwrap();
+            Ok(Response::new(ExportMetricsServiceResponse::default()))
+        }
+    }
+
+    let grpc = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let grpc_address = grpc.local_addr().unwrap();
+    let incoming = futures::stream::unfold(grpc, |listener| async {
+        let connection = listener.accept().await.map(|(stream, _)| stream);
+        Some((connection, listener))
+    });
+    let (sender, mut received) = tokio::sync::mpsc::unbounded_channel();
+    let collector = tokio::spawn(
+        tonic::transport::Server::builder()
+            .add_service(
+                MetricsServiceServer::new(Collector(sender))
+                    .accept_compressed(tonic::codec::CompressionEncoding::Gzip),
+            )
+            .serve_with_incoming(incoming),
+    );
+    let http = TcpListener::bind("127.0.0.1:0").unwrap();
+    let http_endpoint = format!("http://{}", http.local_addr().unwrap());
+    let proxy =
+        matches!(selection, EndpointSelection::TransportDefaults).then(TestHttpCollector::start);
+    let proxy_endpoint = proxy.as_ref().map(|proxy| proxy.endpoint.clone());
+    let http_collector = tokio::task::spawn_blocking(move || {
+        http.set_nonblocking(true).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(15);
+        let mut stream = loop {
+            match http.accept() {
+                Ok((stream, _)) => break stream,
+                Err(error)
+                    if error.kind() == std::io::ErrorKind::WouldBlock
+                        && Instant::now() < deadline =>
+                {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(error) => panic!("HTTP collector accept: {error}"),
+            }
+        };
+        let (header, body) = read_http_request(&mut stream);
+        stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}").unwrap();
+        (header, body)
+    });
+    let worker = tokio::task::spawn_blocking(move || {
+        let mut child = env_export_child();
+        child
+            .env("OTEL_EXPORTER_OTLP_PROTOCOL", "grpc")
+            .env("OTEL_EXPORTER_OTLP_INSECURE", "false")
+            .env("OTEL_EXPORTER_OTLP_HEADERS", "x-scope=generic")
+            .env("OTEL_EXPORTER_OTLP_TRACES_PROTOCOL", "http/json")
+            .env("OTEL_EXPORTER_OTLP_TRACES_HEADERS", "x-scope=traces")
+            .env("OTEL_LOGS_EXPORTER", "none")
+            .env("OTEL_EXPORTER_OTLP_METRICS_INSECURE", "true")
+            .env("OTEL_EXPORTER_OTLP_METRICS_COMPRESSION", "gzip")
+            .env("OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE", "delta")
+            .env(
+                "OTEL_EXPORTER_OTLP_METRICS_DEFAULT_HISTOGRAM_AGGREGATION",
+                "base2_exponential_bucket_histogram",
+            )
+            .env("OTEL_EXPORTER_OTLP_TIMEOUT", "2000")
+            .env("NO_PROXY", "127.0.0.1");
+        child
+            .env("GOTEL_TEST_HTTP_FALLBACK", "invalid-http-default")
+            .env("GOTEL_TEST_GRPC_FALLBACK", "invalid-grpc-default");
+        match selection {
+            EndpointSelection::TransportDefaults => {
+                child
+                    .env("GOTEL_TEST_HTTP_FALLBACK", &http_endpoint)
+                    .env("GOTEL_TEST_GRPC_FALLBACK", grpc_address.to_string())
+                    .env("OTEL_LOGS_EXPORTER", "otlp")
+                    .env("OTEL_EXPORTER_OTLP_LOGS_PROTOCOL", "http/protobuf")
+                    .env(
+                        "OTEL_EXPORTER_OTLP_LOGS_ENDPOINT",
+                        "http://otel.example.invalid/remote-logs",
+                    )
+                    .env("HTTP_PROXY", proxy_endpoint.as_deref().unwrap())
+                    .env_remove("NO_PROXY");
+            }
+            EndpointSelection::SharedGrpc => {
+                child
+                    .env("OTEL_EXPORTER_OTLP_ENDPOINT", grpc_address.to_string())
+                    .env(
+                        "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT",
+                        format!("{http_endpoint}/custom-traces"),
+                    );
+            }
+            EndpointSelection::SharedHttp => {
+                child
+                    .env("OTEL_EXPORTER_OTLP_ENDPOINT", &http_endpoint)
+                    .env(
+                        "OTEL_EXPORTER_OTLP_METRICS_ENDPOINT",
+                        grpc_address.to_string(),
+                    );
+            }
+        }
+        child.output().unwrap()
+    });
+    let output = worker.await.unwrap();
+    assert!(
+        output.status.success(),
+        "worker stdout: {}\nworker stderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let (headers, body) = http_collector.await.unwrap();
+    let headers = headers.to_ascii_lowercase();
+    let expected_path = match selection {
+        EndpointSelection::SharedGrpc => "/custom-traces",
+        _ => "/v1/traces",
+    };
+    assert!(headers.starts_with(&format!("post {expected_path} http/1.1")));
+    assert!(headers.contains("\r\ncontent-type: application/json"));
+    assert!(headers.contains("\r\nx-scope: traces\r\n"));
+    let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(
+        body["resourceSpans"][0]["scopeSpans"][0]["spans"][0]["name"],
+        "test.operation"
+    );
+
+    let request = received.try_recv().unwrap();
+    let metric = &request.resource_metrics[0].scope_metrics[0].metrics[0];
+    assert_eq!(metric.name, "test.histogram");
+    let Some(metric::Data::ExponentialHistogram(histogram)) = &metric.data else {
+        panic!("expected exponential histogram, got {:?}", metric.data);
+    };
+    assert_eq!(
+        histogram.aggregation_temporality,
+        AggregationTemporality::Delta as i32
+    );
+    assert_eq!(histogram.data_points[0].count, 1);
+    if let Some(proxy) = proxy {
+        let requests = proxy.stop();
+        assert!(requests
+            .iter()
+            .any(|(path, _)| path == "http://otel.example.invalid/remote-logs"));
+    }
+    collector.abort();
 }

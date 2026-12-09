@@ -1,6 +1,7 @@
 #[cfg(feature = "otlp")]
 use crate::{
-    payload::{PayloadClient, PayloadCounters, Signal},
+    otlp_env::{self, EndpointDefaults, Signal},
+    payload::{PayloadClient, PayloadCounters, Signal as PayloadSignal},
     DeliveryConfig, PayloadStats,
 };
 use crate::{Namer, NamingError, Operation, Shutdown};
@@ -12,6 +13,8 @@ use opentelemetry::{
     trace::{SpanKind, TraceContextExt, Tracer, TracerProvider},
     Context,
 };
+#[cfg(feature = "otlp")]
+use opentelemetry_otlp::Protocol;
 use opentelemetry_sdk::{
     logs::SdkLoggerProvider, metrics::SdkMeterProvider, trace::SdkTracerProvider,
 };
@@ -153,13 +156,6 @@ impl Default for OtlpSignals {
     }
 }
 
-#[cfg(feature = "otlp")]
-impl OtlpSignals {
-    pub(crate) fn any(self) -> bool {
-        self.traces || self.metrics || self.logs
-    }
-}
-
 /// OTLP configuration. Exporters also honor the standard OTEL environment.
 #[cfg(feature = "otlp")]
 pub struct ApplicationConfig {
@@ -197,8 +193,8 @@ pub type InitError = Box<dyn std::error::Error + Send + Sync>;
 
 #[cfg(feature = "otlp")]
 impl Application {
-    /// Build owned HTTP/protobuf trace, metric and log pipelines. No Tokio runtime
-    /// is required: batch/periodic exporters use SDK workers and a blocking client.
+    /// Build owned OTLP trace, metric and log pipelines from the standard OTEL
+    /// environment. No async runtime is required. HTTP/protobuf is the default.
     pub fn otlp(config: ApplicationConfig) -> Result<Self, InitError> {
         Self::otlp_with_delivery(config, DeliveryConfig::default())
     }
@@ -209,8 +205,33 @@ impl Application {
         config: ApplicationConfig,
         delivery: DeliveryConfig,
     ) -> Result<Self, InitError> {
+        Self::otlp_selected(config, delivery, false, EndpointDefaults::default())
+    }
+
+    pub(crate) fn otlp_selected(
+        config: ApplicationConfig,
+        delivery: DeliveryConfig,
+        explicit_only: bool,
+        defaults: EndpointDefaults<'_>,
+    ) -> Result<Self, InitError> {
+        let [traces, metrics, logs] = Signal::ALL.map(|signal| {
+            if signal.enabled(&config, explicit_only) {
+                signal.protocol().map(Some)
+            } else {
+                Ok(None)
+            }
+        });
+        let protocols = [traces?, metrics?, logs?];
+        #[cfg(feature = "otlp-grpc")]
+        if protocols.contains(&Some(Protocol::Grpc)) {
+            return Self::otlp_mixed(config, delivery, protocols, defaults);
+        }
+        #[cfg(not(feature = "otlp-grpc"))]
+        if protocols.contains(&Some(Protocol::Grpc)) {
+            return Err("OTLP gRPC requires the otlp-grpc feature".into());
+        }
         delivery.validate()?;
-        let (exporters, payload) = http_exporters(&config, delivery, config.signals)?;
+        let (exporters, payload) = http_exporters(&config, delivery, protocols, defaults)?;
         let names = Namer::new(config.service_name.clone())?;
         let resource = telemetry_resource(config.service_name, config.resources);
         Ok(Self::with_otlp_exporters(
@@ -254,6 +275,21 @@ impl Application {
                 reader = reader.with_interval(interval);
             }
             meter = meter.with_reader(reader.build());
+            if otlp_env::use_exponential_histogram() {
+                use opentelemetry_sdk::metrics::{Aggregation, InstrumentKind, Stream};
+                meter = meter.with_view(|instrument| {
+                    (instrument.kind() == InstrumentKind::Histogram).then(|| {
+                        Stream::builder()
+                            .with_aggregation(Aggregation::Base2ExponentialHistogram {
+                                max_size: 160,
+                                max_scale: 20,
+                                record_min_max: true,
+                            })
+                            .build()
+                            .expect("valid exponential histogram aggregation")
+                    })
+                });
+            }
         }
         if let Some(exporter) = log_exporter {
             let mut processor = BatchLogProcessor::builder(exporter);
@@ -294,53 +330,57 @@ pub(crate) type OtlpExporters = (
 pub(crate) fn http_exporters(
     config: &ApplicationConfig,
     delivery: DeliveryConfig,
-    signals: OtlpSignals,
+    protocols: [Option<Protocol>; 3],
+    defaults: EndpointDefaults<'_>,
 ) -> Result<(OtlpExporters, Option<Arc<PayloadCounters>>), InitError> {
-    use opentelemetry_otlp::{Protocol, WithExportConfig, WithHttpConfig};
-    if !signals.any() {
-        return Ok((OtlpExporters::default(), None));
-    }
-    let mut client = reqwest::blocking::Client::builder();
-    if let Some(timeout) = delivery.request_timeout {
-        client = client.timeout(timeout);
-    }
-    if config.bypass_proxy {
-        client = client.no_proxy();
-    }
-    let client = client.build()?;
+    use opentelemetry_otlp::{WithExportConfig, WithHttpConfig};
     let payload = Arc::new(PayloadCounters::default());
-    let http_client = |signal| PayloadClient {
-        inner: client.clone(),
-        signal,
-        max_bytes: delivery.max_request_bytes,
-        counters: Arc::clone(&payload),
-    };
-    let mut traces = opentelemetry_otlp::SpanExporter::builder()
-        .with_http()
-        .with_protocol(Protocol::HttpBinary)
-        .with_http_client(http_client(Signal::Traces));
-    let mut metrics = opentelemetry_otlp::MetricExporter::builder()
-        .with_http()
-        .with_protocol(Protocol::HttpBinary)
-        .with_http_client(http_client(Signal::Metrics));
-    let mut logs = opentelemetry_otlp::LogExporter::builder()
-        .with_http()
-        .with_protocol(Protocol::HttpBinary)
-        .with_http_client(http_client(Signal::Logs));
-    if let Some(base) = &config.endpoint {
-        traces = traces.with_endpoint(signal_endpoint(base, "traces")?);
-        metrics = metrics.with_endpoint(signal_endpoint(base, "metrics")?);
-        logs = logs.with_endpoint(signal_endpoint(base, "logs")?);
+    macro_rules! exporter {
+        ($signal:ident, $protocol:expr, $exporter:ident) => {{
+            let signal = Signal::$signal;
+            match $protocol {
+                Some(protocol @ (Protocol::HttpBinary | Protocol::HttpJson)) => {
+                    if protocol == Protocol::HttpJson && delivery.max_request_bytes.is_some() {
+                        return Err("OTLP request byte splitting requires HTTP/protobuf".into());
+                    }
+                    let endpoint = signal.endpoint_override(
+                        config.endpoint.as_deref(),
+                        defaults.for_protocol(protocol),
+                    );
+                    let bypass_proxy = config.bypass_proxy
+                        || (config.endpoint.is_none()
+                            && endpoint
+                                .is_some_and(|fallback| defaults.bypass_http_proxy(fallback)));
+                    let mut builder = opentelemetry_otlp::$exporter::builder()
+                        .with_http()
+                        .with_protocol(protocol)
+                        .with_http_client(PayloadClient {
+                            inner: signal.http_client(bypass_proxy, delivery.request_timeout)?,
+                            signal: PayloadSignal::$signal,
+                            max_bytes: delivery.max_request_bytes,
+                            counters: Arc::clone(&payload),
+                        });
+                    if let Some(base) = endpoint {
+                        builder = builder.with_endpoint(signal_endpoint(base, signal.path())?);
+                    }
+                    if let Some(timeout) = delivery.request_timeout {
+                        builder = builder.with_timeout(timeout);
+                    }
+                    Some(builder.build()?)
+                }
+                _ => None,
+            }
+        }};
     }
-    // Build exporters before starting any provider workers; a configuration
-    // failure cannot leave a half-created provider running in the background.
-    let trace_exporter = signals.traces.then(|| traces.build()).transpose()?;
-    let metric_exporter = signals.metrics.then(|| metrics.build()).transpose()?;
-    let log_exporter = signals.logs.then(|| logs.build()).transpose()?;
-    Ok((
-        (trace_exporter, metric_exporter, log_exporter),
-        delivery.max_request_bytes.map(|_| payload),
-    ))
+    let [trace_protocol, metric_protocol, log_protocol] = protocols;
+    let exporters = (
+        exporter!(Traces, trace_protocol, SpanExporter),
+        exporter!(Metrics, metric_protocol, MetricExporter),
+        exporter!(Logs, log_protocol, LogExporter),
+    );
+    let split =
+        delivery.max_request_bytes.is_some() && protocols.contains(&Some(Protocol::HttpBinary));
+    Ok((exporters, split.then_some(payload)))
 }
 
 #[cfg(feature = "otlp")]

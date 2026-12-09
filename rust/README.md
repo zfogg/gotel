@@ -45,13 +45,25 @@ app.shutdown()?;
 # }
 ```
 
-`Application::otlp` owns trace, metric and log providers and honors standard OTEL
-configuration. It never installs global providers. Initialize and shut down its
-blocking HTTP client outside an async runtime, or in a blocking task. Disable
-default features to supply your own providers through `Application::with_providers`.
-Programs that already link a SQL engine can disable default features and enable
-only `otlp` or `otlp-grpc`. The `sql` feature gates Sequel and SQL helpers.
-Database adapters enable it automatically.
+`Application::otlp` owns trace, metric and log providers. It honors
+`OTEL_SDK_DISABLED` and `OTEL_TRACES_EXPORTER`, `OTEL_METRICS_EXPORTER` and
+`OTEL_LOGS_EXPORTER` set to `none`. Initialize and shut it down outside an
+async runtime. It never installs global providers.
+
+Use the standard `OTEL_EXPORTER_OTLP_*` settings for each pipeline. Per-signal
+settings override the shared settings. The SDK handles endpoint paths, headers,
+timeouts, compression and metric temporality. Gotel selects `http/protobuf`
+(the default), `http/json` or `grpc` with the `otlp-grpc` feature. It supports
+PEM files for custom trust and
+client authentication through `CERTIFICATE`, `CLIENT_CERTIFICATE` and
+`CLIENT_KEY`. A programmatic `ApplicationConfig::endpoint` overrides endpoint
+environment variables. Set `OTEL_EXPORTER_OTLP_METRICS_DEFAULT_HISTOGRAM_AGGREGATION`
+to `base2_exponential_bucket_histogram` for exponential histograms.
+
+Disable default features to supply your own providers through
+`Application::with_providers`. Programs that already link a SQL engine can disable
+default features and enable only `otlp` or `otlp-grpc`. The `sql` feature gates
+Sequel and SQL helpers. Database adapters enable it automatically.
 
 For an embedded host that resolves telemetry settings once, use `Application::otlp_with_delivery`
 with a `DeliveryConfig`. Set trace and log queue capacity, record count per export,
@@ -85,7 +97,6 @@ to the queued operation, including across threads. The receiver preserves
 sampling and trace state from the parent.
 
 
-
 Stop telemetry producers before shutdown. `Application::begin_shutdown` starts
 a coordinator off the calling thread. Wait on its handle with your shutdown
 budget if accepted telemetry needs to reach the collector. Traces, logs, and
@@ -108,3 +119,21 @@ are never recorded automatically.
 Use application-owned route templates and operation identifiers. HTTP client name
 helpers remove URL credentials, query strings and fragments, and normalize common
 numeric/UUID identifiers; arbitrary path segments must already be safe to export.
+
+## Process telemetry
+
+Enable `process` for executables that want an opt-in process registry. Start
+`gotel::process::Runtime` at the synchronous entry point, before creating an
+async runtime. It starts signals with a shared or signal-specific OTLP endpoint
+or an explicit `OTEL_TRACES_EXPORTER=otlp`, `OTEL_METRICS_EXPORTER=otlp`, or
+`OTEL_LOGS_EXPORTER=otlp` selection. Applications that ship with a collector
+can use `Runtime::start_with_default_endpoint` so standard environment endpoints
+take precedence. If the collector listens on different ports for HTTP and gRPC,
+use `Runtime::start_with_transport_defaults` to select the fallback per signal
+after resolving its protocol. Use `gotel::process::Span` for unprefixed, explicitly
+parented operation spans with optional correlated error records.
+
+`gotel::propagation::TraceHeaders` carries W3C trace context across application
+boundaries. `gotel::metrics::WindowGauge` publishes a pending observation once.
+After recording a complete group of windows, `gotel::process::export_completed_windows`
+requests a collection off the application thread.
