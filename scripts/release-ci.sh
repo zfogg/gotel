@@ -20,8 +20,10 @@ if [[ "$os" == windows ]]; then
 fi
 osx_args=()
 compiler=clang-23
+cxx_compiler=clang++-23
 if [[ "$os" == macos ]]; then
   compiler="$(brew --prefix llvm)/bin/clang"
+  cxx_compiler="$(brew --prefix llvm)/bin/clang++"
   export OPENSSL_ROOT_DIR="$(brew --prefix openssl@3)"
   osx_args=(-DCMAKE_OSX_DEPLOYMENT_TARGET=14.0)
 fi
@@ -29,7 +31,7 @@ for linkage in static shared; do
   shared=OFF
   if [[ "$linkage" == shared ]]; then shared=ON; fi
   cmake -S c -B "c/build-$linkage" -G Ninja \
-    -DCMAKE_C_COMPILER="$compiler" -DCMAKE_CXX_COMPILER="${compiler}++" -DCMAKE_BUILD_TYPE=Release \
+    -DCMAKE_C_COMPILER="$compiler" -DCMAKE_CXX_COMPILER="$cxx_compiler" -DCMAKE_BUILD_TYPE=Release \
     -DPython3_EXECUTABLE="$(command -v python)" \
     -DCMAKE_C_EXTENSIONS=OFF -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
     -DBUILD_SHARED_LIBS="$shared" \
