@@ -24,7 +24,7 @@ described in [Sequel's Rust installation guide](https://github.com/zfogg/sequel/
 
 ```no_run
 # fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-# #[cfg(feature = "otlp")]
+# #[cfg(all(feature = "otlp", feature = "sql"))]
 # {
 use gotel::{Application, ApplicationConfig, Query};
 use gotel::opentelemetry::Context;
@@ -53,11 +53,56 @@ async runtime. It never installs global providers.
 Use the standard `OTEL_EXPORTER_OTLP_*` settings for each pipeline. Per-signal
 settings override the shared settings. The SDK handles endpoint paths, headers,
 timeouts, compression and metric temporality. Gotel selects `http/protobuf`
-(the default), `http/json` or `grpc`, and supports PEM files for custom trust and
+(the default), `http/json` or `grpc` with the `otlp-grpc` feature. It supports
+PEM files for custom trust and
 client authentication through `CERTIFICATE`, `CLIENT_CERTIFICATE` and
 `CLIENT_KEY`. A programmatic `ApplicationConfig::endpoint` overrides endpoint
 environment variables. Set `OTEL_EXPORTER_OTLP_METRICS_DEFAULT_HISTOGRAM_AGGREGATION`
 to `base2_exponential_bucket_histogram` for exponential histograms.
+
+Disable default features to supply your own providers through
+`Application::with_providers`. Programs that already link a SQL engine can disable
+default features and enable only `otlp` or `otlp-grpc`. The `sql` feature gates
+Sequel and SQL helpers. Database adapters enable it automatically.
+
+For an embedded host that resolves telemetry settings once, use `Application::otlp_with_delivery`
+with a `DeliveryConfig`. Set trace and log queue capacity, record count per export,
+and export interval independently. Unset options retain SDK environment defaults.
+Full queues drop incoming records so application threads can continue. Consider
+sampling and keeping records small when choosing limits. Hosts that configure
+signals independently can set ApplicationConfig::signals so disabled signals
+start no exporter workers. Enabled signals continue to export independently.
+
+Set `DeliveryConfig::max_request_bytes` to split large uncompressed OTLP/HTTP
+protobuf requests on the export worker. Each emitted request preserves resource
+and scope metadata. Individual records that exceed the cap are skipped and
+counted by `Application::payload_stats`. A transport failure after some parts
+have succeeded stops that split export without replaying its accepted prefix.
+The SDK keeps its own upper bound on the original serialized batch. Queue
+capacity still counts records and does not bound their in-memory byte size.
+
+Use `Application::otlp_with_transports` when the host selects different
+protocols for individual signals. Each HTTP/protobuf exporter and each gRPC
+exporter still uses its signal endpoint and header settings.
+
+Enable `otlp-grpc` to use `Application::otlp_grpc(config, delivery)`. The endpoint
+is the gRPC collector authority, such as `http://localhost:4317`. A dedicated
+Tokio driver handles network I/O. The SDK uses the same background queues as
+the HTTP setup, and the embedding application needs no Tokio runtime.
+The encoded-request splitter applies to HTTP protobuf.
+
+An embedded host can pass W3C `traceparent` and `tracestate` with each work
+request. Call `extract_trace_context` and carry the resulting owned context
+to the queued operation, including across threads. The receiver preserves
+sampling and trace state from the parent.
+
+
+Stop telemetry producers before shutdown. `Application::begin_shutdown` starts
+a coordinator off the calling thread. Wait on its handle with your shutdown
+budget if accepted telemetry needs to reach the collector. Traces, logs, and
+metrics drain concurrently. Timing out leaves the drain running for as long as
+the process stays up. Abrupt process termination can lose in-memory telemetry.
+
 
 Query helpers return driver results and errors unchanged. SQL literals are
 sanitized before export; malformed input omits query text and includes canonical

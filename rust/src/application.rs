@@ -1,14 +1,32 @@
-use crate::{Namer, NamingError, Operation};
+#[cfg(feature = "otlp")]
+use crate::{
+    otlp_env::{self, Signal},
+    payload::{PayloadClient, PayloadCounters, Signal as PayloadSignal},
+    DeliveryConfig, PayloadStats,
+};
+use crate::{Namer, NamingError, Operation, Shutdown};
+#[cfg(feature = "sql")]
+use opentelemetry::metrics::MeterProvider;
 #[cfg(feature = "otlp")]
 use opentelemetry::KeyValue;
 use opentelemetry::{
-    metrics::MeterProvider,
     trace::{SpanKind, TraceContextExt, Tracer, TracerProvider},
     Context,
 };
+#[cfg(feature = "otlp")]
+use opentelemetry_otlp::Protocol;
 use opentelemetry_sdk::{
     logs::SdkLoggerProvider, metrics::SdkMeterProvider, trace::SdkTracerProvider,
 };
+#[cfg(feature = "otlp")]
+use opentelemetry_sdk::{
+    logs::{BatchLogProcessor, LogExporter},
+    metrics::{exporter::PushMetricExporter, PeriodicReader},
+    trace::{BatchSpanProcessor, Sampler, SpanExporter},
+    Resource,
+};
+#[cfg(feature = "otlp")]
+use std::sync::Arc;
 
 /// Owned SDK providers. Cloning provider handles is safe; shutdown is explicit.
 /// Construction never replaces OpenTelemetry's global providers or propagator.
@@ -18,7 +36,7 @@ pub struct Application {
     logger: SdkLoggerProvider,
     names: Namer,
     #[cfg(feature = "otlp")]
-    _grpc_runtime: Option<GrpcRuntime>,
+    payload: Option<Arc<PayloadCounters>>,
 }
 impl Application {
     /// Wrap application-supplied providers, including test/in-memory exporters.
@@ -34,7 +52,7 @@ impl Application {
             logger,
             names: Namer::new(name)?,
             #[cfg(feature = "otlp")]
-            _grpc_runtime: None,
+            payload: None,
         })
     }
     /// Access this application's tracer provider.
@@ -63,6 +81,7 @@ impl Application {
             .start_with_context(&tracer, parent);
         Ok(Operation::new(parent.with_span(span), None, Vec::new()))
     }
+    #[cfg(feature = "sql")]
     /// Create a SQL tracer using these providers and a validated database namespace.
     pub fn database(
         &self,
@@ -85,26 +104,73 @@ impl Application {
         let logs = self.logger.force_flush();
         traces.and(metrics).and(logs)
     }
-    /// Shut down all owned signals. This application must no longer start work.
+    /// Shut down all owned signals concurrently so a slow exporter cannot delay
+    /// the other signals' final export. Stop application work before calling.
     pub fn shutdown(&self) -> opentelemetry_sdk::error::OTelSdkResult {
-        let traces = self.tracer.shutdown();
-        let metrics = self.meter.shutdown();
-        let logs = self.logger.shutdown();
-        traces.and(metrics).and(logs)
+        std::thread::scope(|scope| {
+            let metrics = scope.spawn(|| self.meter.shutdown());
+            let logs = scope.spawn(|| self.logger.shutdown());
+            let traces = self.tracer.shutdown();
+            let metrics = metrics.join().unwrap_or_else(|_| {
+                Err(opentelemetry_sdk::error::OTelSdkError::InternalFailure(
+                    "metrics shutdown panicked".into(),
+                ))
+            });
+            let logs = logs.join().unwrap_or_else(|_| {
+                Err(opentelemetry_sdk::error::OTelSdkError::InternalFailure(
+                    "logs shutdown panicked".into(),
+                ))
+            });
+            traces.and(metrics).and(logs)
+        })
+    }
+
+    /// Start draining owned providers on a coordinator thread. Stop producers
+    /// before calling this method, including operations using cloned providers.
+    /// Waiting is optional and can have a deadline independent of the exporter.
+    pub fn begin_shutdown(self) -> std::io::Result<Shutdown> {
+        Shutdown::start(self)
     }
 }
 
-/// OTLP exporter configuration. Exporters also honor the standard OTEL environment.
+/// Signals for which Gotel starts exporter workers.
+#[cfg(feature = "otlp")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OtlpSignals {
+    /// Export completed spans.
+    pub traces: bool,
+    /// Collect and export metrics.
+    pub metrics: bool,
+    /// Export log records.
+    pub logs: bool,
+}
+
+#[cfg(feature = "otlp")]
+impl Default for OtlpSignals {
+    fn default() -> Self {
+        Self {
+            traces: true,
+            metrics: true,
+            logs: true,
+        }
+    }
+}
+
+/// OTLP configuration. Exporters also honor the standard OTEL environment.
 #[cfg(feature = "otlp")]
 pub struct ApplicationConfig {
     /// Source-owned service identity and operation prefix.
     pub service_name: String,
-    /// Optional base endpoint. HTTP signal paths are appended, preserving prefixes.
+    /// Optional collector endpoint. HTTP appends signal paths and keeps the
+    /// prefix. For gRPC this is the collector authority, including its port.
     pub endpoint: Option<String>,
     /// Explicit resources override detected attributes. Do not include secrets.
     pub resources: Vec<KeyValue>,
-    /// Bypass environment proxies, useful for an explicitly local collector.
+    /// Bypass environment proxies for HTTP, useful for a localhost collector.
+    /// The gRPC transport makes a direct connection.
     pub bypass_proxy: bool,
+    /// Signals enabled by the host. All three are enabled by default.
+    pub signals: OtlpSignals,
 }
 #[cfg(feature = "otlp")]
 impl ApplicationConfig {
@@ -115,6 +181,7 @@ impl ApplicationConfig {
             endpoint: None,
             resources: Vec::new(),
             bypass_proxy: false,
+            signals: OtlpSignals::default(),
         }
     }
 }
@@ -125,145 +192,91 @@ impl ApplicationConfig {
 pub type InitError = Box<dyn std::error::Error + Send + Sync>;
 
 #[cfg(feature = "otlp")]
-struct GrpcRuntime(Option<tokio::runtime::Runtime>);
-
-#[cfg(feature = "otlp")]
-impl Drop for GrpcRuntime {
-    fn drop(&mut self) {
-        if let Some(runtime) = self.0.take() {
-            runtime.shutdown_background();
-        }
-    }
-}
-
-#[cfg(feature = "otlp")]
 impl Application {
-    /// Build owned OTLP pipelines using the standard exporter environment.
-    ///
-    /// Call outside a Tokio runtime. Gotel retains a reactor only when one or
-    /// more signals select gRPC. HTTP/protobuf remains the default.
+    /// Build owned OTLP trace, metric and log pipelines from the standard OTEL
+    /// environment. No async runtime is required. HTTP/protobuf is the default.
     pub fn otlp(config: ApplicationConfig) -> Result<Self, InitError> {
-        Self::otlp_selected(config, false, None)
+        Self::otlp_with_delivery(config, DeliveryConfig::default())
+    }
+
+    /// Build the same background workers with explicit delivery overrides.
+    /// Settings left unset are taken from the OpenTelemetry SDK environment.
+    pub fn otlp_with_delivery(
+        config: ApplicationConfig,
+        delivery: DeliveryConfig,
+    ) -> Result<Self, InitError> {
+        Self::otlp_selected(config, delivery, false, None)
     }
 
     pub(crate) fn otlp_selected(
         config: ApplicationConfig,
+        delivery: DeliveryConfig,
         explicit_only: bool,
         default_endpoint: Option<&str>,
     ) -> Result<Self, InitError> {
-        use crate::otlp_env::Signal;
-        use opentelemetry_otlp::{Protocol, WithExportConfig, WithHttpConfig, WithTonicConfig};
-
-        let names = Namer::new(config.service_name.clone())?;
-        let disabled = std::env::var("OTEL_SDK_DISABLED")
-            .is_ok_and(|value| value.trim().eq_ignore_ascii_case("true"));
-        let protocol = |signal: Signal| {
-            if disabled || !signal.enabled(&config, explicit_only) {
-                Ok(None)
-            } else {
+        let [traces, metrics, logs] = Signal::ALL.map(|signal| {
+            if signal.enabled(&config, explicit_only) {
                 signal.protocol().map(Some)
-            }
-        };
-        let [trace_protocol, metric_protocol, log_protocol] = Signal::ALL.map(protocol);
-        let trace_protocol = trace_protocol?;
-        let metric_protocol = metric_protocol?;
-        let log_protocol = log_protocol?;
-        let grpc_runtime =
-            if [trace_protocol, metric_protocol, log_protocol].contains(&Some(Protocol::Grpc)) {
-                Some(GrpcRuntime(Some(
-                    tokio::runtime::Builder::new_multi_thread()
-                        .worker_threads(1)
-                        .enable_all()
-                        .build()?,
-                )))
             } else {
-                None
-            };
-        let resource = opentelemetry_sdk::Resource::builder()
-            .with_service_name(config.service_name)
-            .with_attributes([
-                KeyValue::new("process.pid", i64::from(std::process::id())),
-                KeyValue::new(
-                    "os.type",
-                    match std::env::consts::OS {
-                        "macos" => "darwin",
-                        other => other,
-                    },
-                ),
-                KeyValue::new(
-                    "host.arch",
-                    match std::env::consts::ARCH {
-                        "x86_64" => "amd64",
-                        "aarch64" => "arm64",
-                        other => other,
-                    },
-                ),
-            ])
-            .with_attributes(config.resources)
-            .build();
-        let tracer = SdkTracerProvider::builder().with_resource(resource.clone());
-        let meter = SdkMeterProvider::builder().with_resource(resource.clone());
-        let logger = SdkLoggerProvider::builder().with_resource(resource);
-        // The SDK handles environment endpoint paths, headers, compression, and
-        // timeouts. Gotel only supplies client TLS material or an explicit override.
-        macro_rules! exporter {
-            ($signal:ident, $protocol:ident, $exporter:ident) => {{
-                let endpoint =
-                    Signal::$signal.endpoint_override(config.endpoint.as_deref(), default_endpoint);
-                match $protocol {
-                    None => None,
-                    Some(Protocol::Grpc) => {
-                        let builder = opentelemetry_otlp::$exporter::builder()
-                            .with_tonic()
-                            .with_protocol(Protocol::Grpc);
-                        let builder = match endpoint {
-                            Some(endpoint) => builder.with_endpoint(endpoint.to_owned()),
-                            None => builder,
-                        };
-                        let builder = match Signal::$signal.grpc_tls(endpoint)? {
-                            Some(tls) => builder.with_tls_config(tls),
-                            None => builder,
-                        };
-                        let _reactor = grpc_runtime
-                            .as_ref()
-                            .and_then(|runtime| runtime.0.as_ref())
-                            .expect("gRPC selects a reactor")
-                            .enter();
-                        Some(builder.build()?)
-                    }
-                    Some(protocol) => {
-                        let builder = opentelemetry_otlp::$exporter::builder()
-                            .with_http()
-                            .with_protocol(protocol);
-                        let builder = match endpoint {
-                            Some(base) => builder
-                                .with_endpoint(signal_endpoint(base, Signal::$signal.path())?),
-                            None => builder,
-                        };
-                        let builder = match Signal::$signal.http_client(config.bypass_proxy)? {
-                            Some(client) => builder.with_http_client(client),
-                            None => builder,
-                        };
-                        Some(builder.build()?)
-                    }
-                }
-            }};
+                Ok(None)
+            }
+        });
+        let protocols = [traces?, metrics?, logs?];
+        #[cfg(feature = "otlp-grpc")]
+        if protocols.contains(&Some(Protocol::Grpc)) {
+            return Self::otlp_mixed(config, delivery, protocols, default_endpoint);
         }
+        #[cfg(not(feature = "otlp-grpc"))]
+        if protocols.contains(&Some(Protocol::Grpc)) {
+            return Err("OTLP gRPC requires the otlp-grpc feature".into());
+        }
+        delivery.validate()?;
+        let (exporters, payload) = http_exporters(&config, delivery, protocols, default_endpoint)?;
+        let names = Namer::new(config.service_name.clone())?;
+        let resource = telemetry_resource(config.service_name, config.resources);
+        Ok(Self::with_otlp_exporters(
+            names, resource, delivery, payload, exporters,
+        ))
+    }
 
-        let traces = exporter!(Traces, trace_protocol, SpanExporter);
-        let metrics = exporter!(Metrics, metric_protocol, MetricExporter);
-        let logs = exporter!(Logs, log_protocol, LogExporter);
-        let tracer = if let Some(traces) = traces {
-            tracer.with_batch_exporter(traces).build()
+    pub(crate) fn with_otlp_exporters(
+        names: Namer,
+        resource: Resource,
+        delivery: DeliveryConfig,
+        payload: Option<Arc<PayloadCounters>>,
+        (trace_exporter, metric_exporter, log_exporter): (
+            Option<impl SpanExporter + 'static>,
+            Option<impl PushMetricExporter>,
+            Option<impl LogExporter + 'static>,
+        ),
+    ) -> Self {
+        let mut tracer = SdkTracerProvider::builder().with_resource(resource.clone());
+        let mut meter = SdkMeterProvider::builder().with_resource(resource.clone());
+        let mut logger = SdkLoggerProvider::builder().with_resource(resource);
+
+        if let Some(exporter) = trace_exporter {
+            let mut processor = BatchSpanProcessor::builder(exporter);
+            if let Some(batch) = delivery.traces {
+                processor = processor.with_batch_config(
+                    opentelemetry_sdk::trace::BatchConfigBuilder::default()
+                        .with_max_queue_size(batch.queue_records)
+                        .with_max_export_batch_size(batch.batch_records)
+                        .with_scheduled_delay(batch.interval)
+                        .build(),
+                );
+            }
+            tracer = tracer.with_span_processor(processor.build());
         } else {
-            tracer
-                .with_sampler(opentelemetry_sdk::trace::Sampler::AlwaysOff)
-                .build()
-        };
-        let meter = if let Some(metrics) = metrics {
-            use opentelemetry_sdk::metrics::{Aggregation, InstrumentKind, Stream};
-            let mut meter = meter.with_periodic_exporter(metrics);
-            if crate::otlp_env::use_exponential_histogram() {
+            tracer = tracer.with_sampler(Sampler::AlwaysOff);
+        }
+        if let Some(exporter) = metric_exporter {
+            let mut reader = PeriodicReader::builder(exporter);
+            if let Some(interval) = delivery.metric_interval {
+                reader = reader.with_interval(interval);
+            }
+            meter = meter.with_reader(reader.build());
+            if otlp_env::use_exponential_histogram() {
+                use opentelemetry_sdk::metrics::{Aggregation, InstrumentKind, Stream};
                 meter = meter.with_view(|instrument| {
                     (instrument.kind() == InstrumentKind::Histogram).then(|| {
                         Stream::builder()
@@ -277,23 +290,92 @@ impl Application {
                     })
                 });
             }
-            meter.build()
-        } else {
-            meter.build()
-        };
-        let logger = if let Some(logs) = logs {
-            logger.with_batch_exporter(logs).build()
-        } else {
-            logger.build()
-        };
-        Ok(Self {
-            tracer,
-            meter,
-            logger,
+        }
+        if let Some(exporter) = log_exporter {
+            let mut processor = BatchLogProcessor::builder(exporter);
+            if let Some(batch) = delivery.logs {
+                processor = processor.with_batch_config(
+                    opentelemetry_sdk::logs::BatchConfigBuilder::default()
+                        .with_max_queue_size(batch.queue_records)
+                        .with_max_export_batch_size(batch.batch_records)
+                        .with_scheduled_delay(batch.interval)
+                        .build(),
+                );
+            }
+            logger = logger.with_log_processor(processor.build());
+        }
+        Self {
+            tracer: tracer.build(),
+            meter: meter.build(),
+            logger: logger.build(),
             names,
-            _grpc_runtime: grpc_runtime,
-        })
+            payload,
+        }
     }
+
+    /// Check the payload limiter without emitting telemetry itself.
+    pub fn payload_stats(&self) -> Option<PayloadStats> {
+        self.payload.as_ref().map(|counters| counters.snapshot())
+    }
+}
+
+#[cfg(feature = "otlp")]
+pub(crate) type OtlpExporters = (
+    Option<opentelemetry_otlp::SpanExporter>,
+    Option<opentelemetry_otlp::MetricExporter>,
+    Option<opentelemetry_otlp::LogExporter>,
+);
+
+#[cfg(feature = "otlp")]
+pub(crate) fn http_exporters(
+    config: &ApplicationConfig,
+    delivery: DeliveryConfig,
+    protocols: [Option<Protocol>; 3],
+    default_endpoint: Option<&str>,
+) -> Result<(OtlpExporters, Option<Arc<PayloadCounters>>), InitError> {
+    use opentelemetry_otlp::{WithExportConfig, WithHttpConfig};
+    let payload = Arc::new(PayloadCounters::default());
+    macro_rules! exporter {
+        ($signal:ident, $protocol:expr, $exporter:ident) => {{
+            let signal = Signal::$signal;
+            match $protocol {
+                Some(protocol @ (Protocol::HttpBinary | Protocol::HttpJson)) => {
+                    if protocol == Protocol::HttpJson && delivery.max_request_bytes.is_some() {
+                        return Err("OTLP request byte splitting requires HTTP/protobuf".into());
+                    }
+                    let mut builder = opentelemetry_otlp::$exporter::builder()
+                        .with_http()
+                        .with_protocol(protocol)
+                        .with_http_client(PayloadClient {
+                            inner: signal
+                                .http_client(config.bypass_proxy, delivery.request_timeout)?,
+                            signal: PayloadSignal::$signal,
+                            max_bytes: delivery.max_request_bytes,
+                            counters: Arc::clone(&payload),
+                        });
+                    if let Some(base) =
+                        signal.endpoint_override(config.endpoint.as_deref(), default_endpoint)
+                    {
+                        builder = builder.with_endpoint(signal_endpoint(base, signal.path())?);
+                    }
+                    if let Some(timeout) = delivery.request_timeout {
+                        builder = builder.with_timeout(timeout);
+                    }
+                    Some(builder.build()?)
+                }
+                _ => None,
+            }
+        }};
+    }
+    let [trace_protocol, metric_protocol, log_protocol] = protocols;
+    let exporters = (
+        exporter!(Traces, trace_protocol, SpanExporter),
+        exporter!(Metrics, metric_protocol, MetricExporter),
+        exporter!(Logs, log_protocol, LogExporter),
+    );
+    let split =
+        delivery.max_request_bytes.is_some() && protocols.contains(&Some(Protocol::HttpBinary));
+    Ok((exporters, split.then_some(payload)))
 }
 
 #[cfg(feature = "otlp")]
@@ -310,4 +392,30 @@ fn signal_endpoint(base: &str, signal: &str) -> Result<String, InitError> {
         endpoint.path().trim_end_matches('/')
     ));
     Ok(endpoint.into())
+}
+
+#[cfg(feature = "otlp")]
+pub(crate) fn telemetry_resource(service_name: String, resources: Vec<KeyValue>) -> Resource {
+    Resource::builder()
+        .with_service_name(service_name)
+        .with_attributes([
+            KeyValue::new("process.pid", i64::from(std::process::id())),
+            KeyValue::new(
+                "os.type",
+                match std::env::consts::OS {
+                    "macos" => "darwin",
+                    other => other,
+                },
+            ),
+            KeyValue::new(
+                "host.arch",
+                match std::env::consts::ARCH {
+                    "x86_64" => "amd64",
+                    "aarch64" => "arm64",
+                    other => other,
+                },
+            ),
+        ])
+        .with_attributes(resources)
+        .build()
 }

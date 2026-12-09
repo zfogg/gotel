@@ -15,7 +15,7 @@ use opentelemetry::{
     Context, KeyValue,
 };
 
-use crate::{Application, ApplicationConfig, InitError};
+use crate::{Application, ApplicationConfig, DeliveryConfig, InitError};
 
 static APPLICATION: OnceLock<Application> = OnceLock::new();
 static STARTUP: Mutex<()> = Mutex::new(());
@@ -32,7 +32,7 @@ impl Runtime {
     /// Call once outside an async runtime. After shutdown this registry cannot be
     /// started again. Use an owned `Application` for independent or repeatable providers.
     pub fn start(config: ApplicationConfig) -> Result<Option<Self>, InitError> {
-        Self::start_selected(config, None)
+        Self::start_with_delivery(config, DeliveryConfig::default(), None)
     }
 
     /// Start with a default OTLP base endpoint for each enabled signal.
@@ -43,17 +43,17 @@ impl Runtime {
         config: ApplicationConfig,
         default_endpoint: &str,
     ) -> Result<Option<Self>, InitError> {
-        Self::start_selected(config, Some(default_endpoint))
+        Self::start_with_delivery(config, DeliveryConfig::default(), Some(default_endpoint))
     }
 
-    fn start_selected(
+    /// Start the process providers with explicit delivery limits and an optional
+    /// environment-overridable default endpoint. Without a default, startup is opt-in.
+    pub fn start_with_delivery(
         config: ApplicationConfig,
+        delivery: DeliveryConfig,
         default_endpoint: Option<&str>,
     ) -> Result<Option<Self>, InitError> {
-        let disabled = std::env::var("OTEL_SDK_DISABLED")
-            .is_ok_and(|value| value.trim().eq_ignore_ascii_case("true"));
-        let configured = crate::otlp_env::any_configured(&config, default_endpoint.is_some());
-        if disabled || !configured {
+        if !crate::otlp_env::any_configured(&config, default_endpoint.is_some()) {
             return Ok(None);
         }
 
@@ -63,7 +63,12 @@ impl Runtime {
         if APPLICATION.get().is_some() {
             return Err(io::Error::other("process telemetry was already started").into());
         }
-        let app = Application::otlp_selected(config, default_endpoint.is_none(), default_endpoint)?;
+        let app = Application::otlp_selected(
+            config,
+            delivery,
+            default_endpoint.is_none(),
+            default_endpoint,
+        )?;
         APPLICATION
             .set(app)
             .map_err(|_| io::Error::other("process telemetry was already started"))?;

@@ -7,7 +7,7 @@ Enable only the integrations you use:
 | `http-axum` | `gotel::tracers::axum` | Axum 0.8 |
 | `http-reqwest` | `gotel::tracers::reqwest` | reqwest 0.13 |
 | `db-sqlx` | `gotel::tracers::sqlx` | SQLx 0.8 (PostgreSQL, MySQL, SQLite) |
-| `db-rusqlite` | `gotel::tracers::rusqlite` | rusqlite 0.32 |
+| `db-rusqlite` | `gotel::tracers::rusqlite` | rusqlite 0.43 |
 | `db-duckdb` | `gotel::tracers::duckdb` | official duckdb-rs 1.20000.x (DuckDB 2.0) |
 | `db-clickhouse` | `gotel::tracers::clickhouse` | official ClickHouse client 0.15; Rust 1.89+ |
 | `redis` | `gotel::tracers::redis` | redis-rs 1.8, sync and async |
@@ -17,9 +17,13 @@ Enable only the integrations you use:
 gotel = { git = "https://github.com/zfogg/gotel", features = ["http-axum", "http-reqwest", "db-sqlx", "redis"] }
 ```
 
-Keep your native library dependencies at the compatible versions above. The SQLx
-and rusqlite versions share a SQLite native dependency and preserve Gotel's Rust
-1.88 minimum. Select SQLx's database/runtime/TLS features in your application.
+Keep your native library dependencies at the compatible versions above. SQLx 0.9
+and rusqlite 0.43 can share libsqlite3-sys 0.40. SQLx 0.8 with SQLite uses
+libsqlite3-sys 0.30, so SQLite programs using that adapter cannot enable
+`db-rusqlite` in the same dependency graph. SQLx 0.8 PostgreSQL and MySQL do
+not link SQLite. The isolated test manifest under `compat/sqlx08` exercises
+the older native binding. Select SQLx's database/runtime/TLS features in
+your application.
 Adapters use the providers on your `Application`, never process-global providers.
 Apply one Gotel adapter at each I/O boundary to avoid duplicate observations.
 
@@ -55,8 +59,7 @@ headers and request/response bodies are not exported. Client 4xx/5xx and server
 
 ## SQLx
 
-```no_run
-# #[cfg(feature = "db-sqlx")]
+```ignore
 # async fn read(app: &gotel::Application, pool: &sqlx::SqlitePool) -> Result<(), Box<dyn std::error::Error>> {
 use gotel::{opentelemetry::Context, tracers};
 let tracer = tracers::sqlx::Tracer::<sqlx::Sqlite>::new(app, "storage.sqlite", "example")?;

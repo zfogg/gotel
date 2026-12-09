@@ -47,7 +47,7 @@ pub mod sqlx09;
         feature = "db-rusqlite",
         feature = "db-duckdb",
         feature = "db-clickhouse",
-        feature = "db-sqlx",
+        feature = "db-sqlx-09",
         feature = "redis"
     )
 ))]

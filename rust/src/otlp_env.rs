@@ -34,6 +34,14 @@ impl Signal {
     }
 
     pub(crate) fn enabled(self, config: &ApplicationConfig, explicit_only: bool) -> bool {
+        let selected = match self {
+            Self::Traces => config.signals.traces,
+            Self::Metrics => config.signals.metrics,
+            Self::Logs => config.signals.logs,
+        };
+        if !selected || sdk_disabled() {
+            return false;
+        }
         let exporter = configured_env(&format!("OTEL_{}_EXPORTER", self.upper()));
         !exporter
             .as_deref()
@@ -66,15 +74,15 @@ impl Signal {
     pub(crate) fn http_client(
         self,
         bypass_proxy: bool,
-    ) -> Result<Option<reqwest::blocking::Client>, InitError> {
+        timeout: Option<Duration>,
+    ) -> Result<reqwest::blocking::Client, InitError> {
         let tls = self.tls_material()?;
-        if !bypass_proxy && tls.is_empty() {
-            return Ok(None);
-        }
-        let timeout = self
-            .value("TIMEOUT")
-            .and_then(|value| value.parse::<u64>().ok())
-            .map(Duration::from_millis)
+        let timeout = timeout
+            .or_else(|| {
+                self.value("TIMEOUT")
+                    .and_then(|value| value.parse::<u64>().ok())
+                    .map(Duration::from_millis)
+            })
             .unwrap_or(Duration::from_secs(10));
         let mut client = reqwest::blocking::Client::builder().timeout(timeout);
         if bypass_proxy {
@@ -90,27 +98,31 @@ impl Signal {
             cert.extend_from_slice(&key);
             client = client.identity(reqwest::Identity::from_pem(&cert)?);
         }
-        Ok(Some(client.build()?))
+        Ok(client.build()?)
     }
 
+    #[cfg(feature = "otlp-grpc")]
+    pub(crate) fn grpc_endpoint(self, endpoint: Option<&str>) -> Option<String> {
+        let endpoint = endpoint
+            .map(str::to_owned)
+            .or_else(|| self.value("ENDPOINT"))?;
+        if endpoint.contains("://") {
+            return Some(endpoint);
+        }
+        let insecure = self
+            .value("INSECURE")
+            .is_some_and(|value| value.eq_ignore_ascii_case("true"));
+        let scheme = if insecure { "http" } else { "https" };
+        Some(format!("{scheme}://{endpoint}"))
+    }
+
+    #[cfg(feature = "otlp-grpc")]
     pub(crate) fn grpc_tls(
         self,
         endpoint: Option<&str>,
     ) -> Result<Option<tonic::transport::ClientTlsConfig>, InitError> {
         use tonic::transport::{Certificate, ClientTlsConfig, Identity};
-        let endpoint = endpoint
-            .map(str::to_owned)
-            .or_else(|| self.value("ENDPOINT"));
-        let secure = endpoint.as_deref().is_some_and(|endpoint| {
-            if let Some((scheme, _)) = endpoint.split_once("://") {
-                scheme.eq_ignore_ascii_case("https")
-            } else {
-                !self
-                    .value("INSECURE")
-                    .is_some_and(|value| value.eq_ignore_ascii_case("true"))
-            }
-        });
-        if !secure {
+        if !endpoint.is_some_and(|endpoint| endpoint.starts_with("https://")) {
             return Ok(None);
         }
         let material = self.tls_material()?;
@@ -144,14 +156,15 @@ struct TlsMaterial {
     identity: Option<(Vec<u8>, Vec<u8>)>,
 }
 
-impl TlsMaterial {
-    fn is_empty(&self) -> bool {
-        self.ca.is_none() && self.identity.is_none()
-    }
+fn sdk_disabled() -> bool {
+    configured_env("OTEL_SDK_DISABLED").is_some_and(|value| value.eq_ignore_ascii_case("true"))
 }
 
 fn configured_env(key: &str) -> Option<String> {
-    env::var(key).ok().filter(|value| !value.trim().is_empty())
+    env::var(key)
+        .ok()
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty())
 }
 
 fn invalid(message: &'static str) -> InitError {

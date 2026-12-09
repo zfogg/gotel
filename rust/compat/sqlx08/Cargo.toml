@@ -1,0 +1,12 @@
+[package]
+name = "gotel-sqlx08-test"
+version = "0.0.0"
+publish = false
+edition = "2021"
+
+[dev-dependencies]
+gotel = { path = "../..", default-features = false, features = ["db-sqlx"] }
+opentelemetry_sdk = { version = "0.33.1", features = ["testing"] }
+futures = "0.3"
+sqlx = { version = "0.8.6", default-features = false, features = ["sqlite", "runtime-tokio"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }

@@ -1,4 +1,4 @@
-use crate::{operation::QueryMetrics, Application, Namer, NamingError, Operation};
+use crate::{operation::OperationMetrics, Application, Namer, NamingError, Operation};
 use opentelemetry::{
     metrics::MeterProvider,
     trace::{SpanKind, TraceContextExt, Tracer, TracerProvider},
@@ -9,7 +9,7 @@ use opentelemetry_sdk::trace::SdkTracer;
 #[derive(Clone)]
 pub(super) struct Observer {
     tracer: SdkTracer,
-    metrics: QueryMetrics,
+    metrics: OperationMetrics,
     pub names: Namer,
 }
 impl Observer {
@@ -22,10 +22,7 @@ impl Observer {
         let meter = app.meter_provider().meter("gotel/adapters");
         Ok(Self {
             tracer: app.tracer_provider().tracer("gotel/adapters"),
-            metrics: QueryMetrics {
-                duration: meter.f64_histogram(duration).with_unit("s").build(),
-                count: meter.u64_counter(count).build(),
-            },
+            metrics: OperationMetrics::new(&meter, count, duration),
             names: Namer::new(prefix)?,
         })
     }
