@@ -1,7 +1,13 @@
 //! Composable Rust tracing layers. The caller owns subscriber installation and filtering.
 use crate::Application;
-use opentelemetry::trace::TracerProvider;
+use opentelemetry::{
+    logs::{LogRecord, Logger, LoggerProvider, Severity},
+    trace::TracerProvider,
+    InstrumentationScope,
+};
 use opentelemetry_appender_tracing::layer::OpenTelemetryTracingBridge;
+use opentelemetry_sdk::logs::{SdkLogRecord, SdkLogger, SdkLoggerProvider};
+use std::time::SystemTime;
 use tracing::{Metadata, Subscriber};
 use tracing_subscriber::{filter::filter_fn, registry::LookupSpan, Layer};
 
@@ -36,6 +42,37 @@ where
         }))
 }
 
+struct TimestampedProvider(SdkLoggerProvider);
+struct TimestampedLogger(SdkLogger);
+
+impl LoggerProvider for TimestampedProvider {
+    type Logger = TimestampedLogger;
+
+    fn logger_with_scope(&self, scope: InstrumentationScope) -> Self::Logger {
+        TimestampedLogger(self.0.logger_with_scope(scope))
+    }
+}
+
+impl Logger for TimestampedLogger {
+    type LogRecord = SdkLogRecord;
+
+    fn create_log_record(&self) -> Self::LogRecord {
+        let mut record = self.0.create_log_record();
+        // The SDK fills ObservedTimestamp. The event itself also needs
+        // Timestamp for backends that index logs by event time.
+        record.set_timestamp(SystemTime::now());
+        record
+    }
+
+    fn emit(&self, record: Self::LogRecord) {
+        self.0.emit(record);
+    }
+
+    fn event_enabled(&self, level: Severity, target: &str, name: Option<&str>) -> bool {
+        self.0.event_enabled(level, target, name)
+    }
+}
+
 /// Export allowlisted tracing events. Existing console loggers can remain
 /// installed alongside this layer. Trace context is inherited when a gotel
 /// context is attached for the current event or a tracing span is entered.
@@ -46,9 +83,10 @@ pub fn logs<S>(
 where
     S: Subscriber + for<'a> LookupSpan<'a>,
 {
-    OpenTelemetryTracingBridge::new(app.logger_provider()).with_filter(filter_fn(move |metadata| {
-        !exporter_target(metadata.target()) && allow(metadata)
-    }))
+    OpenTelemetryTracingBridge::new(&TimestampedProvider(app.logger_provider().clone()))
+        .with_filter(filter_fn(move |metadata| {
+            !exporter_target(metadata.target()) && allow(metadata)
+        }))
 }
 
 #[cfg(test)]
@@ -111,6 +149,7 @@ mod tests {
         assert_eq!(inner.parent_span_id, traced.span_context.span_id());
         let records = logs_exporter.get_emitted_logs().unwrap();
         assert_eq!(records.len(), 1);
+        assert!(records[0].record.timestamp().is_some());
         let log_context = records[0].record.trace_context().unwrap();
         assert_eq!(log_context.span_id, traced.span_context.span_id());
         assert_eq!(log_context.trace_id, traced.span_context.trace_id());

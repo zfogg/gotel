@@ -5,16 +5,17 @@ use std::{env, fs, io, time::Duration};
 #[derive(Clone, Copy, Default)]
 pub(crate) struct EndpointDefaults<'a> {
     pub(crate) http: Option<&'a str>,
+    #[cfg(any(feature = "otlp-grpc", feature = "process"))]
     pub(crate) grpc: Option<&'a str>,
     pub(crate) bypass_loopback_proxy: bool,
 }
 
 impl<'a> EndpointDefaults<'a> {
     pub(crate) fn for_protocol(self, protocol: Protocol) -> Option<&'a str> {
-        if protocol == Protocol::Grpc {
-            self.grpc
-        } else {
-            self.http
+        match protocol {
+            #[cfg(feature = "otlp-grpc")]
+            Protocol::Grpc => self.grpc,
+            _ => self.http,
         }
     }
 
@@ -97,7 +98,10 @@ impl Signal {
         match self.value("PROTOCOL").as_deref() {
             None | Some("http/protobuf") => Ok(Protocol::HttpBinary),
             Some("http/json") => Ok(Protocol::HttpJson),
+            #[cfg(feature = "otlp-grpc")]
             Some("grpc") => Ok(Protocol::Grpc),
+            #[cfg(not(feature = "otlp-grpc"))]
+            Some("grpc") => Err(invalid("OTLP gRPC requires the otlp-grpc feature")),
             _ => Err(invalid("unsupported OTLP protocol")),
         }
     }

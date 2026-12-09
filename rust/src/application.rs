@@ -226,10 +226,6 @@ impl Application {
         if protocols.contains(&Some(Protocol::Grpc)) {
             return Self::otlp_mixed(config, delivery, protocols, defaults);
         }
-        #[cfg(not(feature = "otlp-grpc"))]
-        if protocols.contains(&Some(Protocol::Grpc)) {
-            return Err("OTLP gRPC requires the otlp-grpc feature".into());
-        }
         delivery.validate()?;
         let (exporters, payload) = http_exporters(&config, delivery, protocols, defaults)?;
         let names = Namer::new(config.service_name.clone())?;
