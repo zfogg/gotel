@@ -49,7 +49,7 @@ jobs:
       id-token: write
       attestations: write
       artifact-metadata: write
-    uses: zfogg/cxx-github-release-action/.github/workflows/release.yml@8bff01f2ce15f3c4c8301b920b5f40614def7d5b
+    uses: zfogg/cxx-github-release-action/.github/workflows/release.yml@266f491094c41adfe46c02c344bf98ebbe3037d0
     with:
       build_script: scripts/release-ci.sh
       python_version: "3.12"
