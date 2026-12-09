@@ -2,6 +2,37 @@ use crate::{ApplicationConfig, InitError};
 use opentelemetry_otlp::Protocol;
 use std::{env, fs, io, time::Duration};
 
+#[derive(Clone, Copy, Default)]
+pub(crate) struct EndpointDefaults<'a> {
+    pub(crate) http: Option<&'a str>,
+    pub(crate) grpc: Option<&'a str>,
+    pub(crate) bypass_loopback_proxy: bool,
+}
+
+impl<'a> EndpointDefaults<'a> {
+    pub(crate) fn for_protocol(self, protocol: Protocol) -> Option<&'a str> {
+        if protocol == Protocol::Grpc {
+            self.grpc
+        } else {
+            self.http
+        }
+    }
+
+    pub(crate) fn bypass_http_proxy(self, fallback: &str) -> bool {
+        self.bypass_loopback_proxy
+            && url::Url::parse(fallback).is_ok_and(|url| match url.host() {
+                Some(url::Host::Ipv4(address)) => address.is_loopback(),
+                Some(url::Host::Ipv6(address)) => address.is_loopback(),
+                _ => false,
+            })
+    }
+
+    #[cfg(feature = "process")]
+    pub(crate) fn any(self) -> bool {
+        self.http.is_some() || self.grpc.is_some()
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(crate) enum Signal {
     Traces,

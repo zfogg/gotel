@@ -15,7 +15,9 @@ use opentelemetry::{
     Context, KeyValue,
 };
 
-use crate::{Application, ApplicationConfig, DeliveryConfig, InitError};
+use crate::{
+    otlp_env::EndpointDefaults, Application, ApplicationConfig, DeliveryConfig, InitError,
+};
 
 static APPLICATION: OnceLock<Application> = OnceLock::new();
 static STARTUP: Mutex<()> = Mutex::new(());
@@ -53,7 +55,46 @@ impl Runtime {
         delivery: DeliveryConfig,
         default_endpoint: Option<&str>,
     ) -> Result<Option<Self>, InitError> {
-        if !crate::otlp_env::any_configured(&config, default_endpoint.is_some()) {
+        Self::start_selected(
+            config,
+            delivery,
+            EndpointDefaults {
+                http: default_endpoint,
+                grpc: default_endpoint,
+                ..EndpointDefaults::default()
+            },
+        )
+    }
+
+    /// Start the process providers with distinct default endpoints for HTTP and gRPC.
+    ///
+    /// Each signal selects its protocol first. An explicit application endpoint,
+    /// a per-signal OTEL endpoint, or a shared OTEL endpoint overrides the
+    /// matching default, in that precedence order. A literal loopback HTTP
+    /// fallback bypasses environment proxies.
+    pub fn start_with_transport_defaults(
+        config: ApplicationConfig,
+        delivery: DeliveryConfig,
+        http_endpoint: &str,
+        grpc_endpoint: &str,
+    ) -> Result<Option<Self>, InitError> {
+        Self::start_selected(
+            config,
+            delivery,
+            EndpointDefaults {
+                http: Some(http_endpoint),
+                grpc: Some(grpc_endpoint),
+                bypass_loopback_proxy: true,
+            },
+        )
+    }
+
+    fn start_selected(
+        config: ApplicationConfig,
+        delivery: DeliveryConfig,
+        defaults: EndpointDefaults<'_>,
+    ) -> Result<Option<Self>, InitError> {
+        if !crate::otlp_env::any_configured(&config, defaults.any()) {
             return Ok(None);
         }
 
@@ -63,12 +104,7 @@ impl Runtime {
         if APPLICATION.get().is_some() {
             return Err(io::Error::other("process telemetry was already started").into());
         }
-        let app = Application::otlp_selected(
-            config,
-            delivery,
-            default_endpoint.is_none(),
-            default_endpoint,
-        )?;
+        let app = Application::otlp_selected(config, delivery, !defaults.any(), defaults)?;
         APPLICATION
             .set(app)
             .map_err(|_| io::Error::other("process telemetry was already started"))?;

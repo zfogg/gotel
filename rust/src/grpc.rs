@@ -1,6 +1,6 @@
 use crate::{
     application::{http_exporters, telemetry_resource, OtlpExporters},
-    otlp_env::Signal,
+    otlp_env::{EndpointDefaults, Signal},
     Application, ApplicationConfig, DeliveryConfig, InitError, Namer,
 };
 use opentelemetry_otlp::{Protocol, WithExportConfig, WithTonicConfig};
@@ -83,26 +83,32 @@ impl Application {
                     OtlpTransport::Grpc => Protocol::Grpc,
                 })
         });
-        Self::otlp_mixed(config, delivery, protocols, None)
+        Self::otlp_mixed(config, delivery, protocols, EndpointDefaults::default())
     }
 
     pub(crate) fn otlp_mixed(
         config: ApplicationConfig,
         delivery: DeliveryConfig,
         protocols: [Option<Protocol>; 3],
-        default_endpoint: Option<&str>,
+        defaults: EndpointDefaults<'_>,
     ) -> Result<Self, InitError> {
         delivery.validate()?;
         let names = Namer::new(config.service_name.clone())?;
         let ((http_traces, http_metrics, http_logs), payload) =
-            http_exporters(&config, delivery, protocols, default_endpoint)?;
+            http_exporters(&config, delivery, protocols, defaults)?;
         let driver = protocols
             .contains(&Some(Protocol::Grpc))
             .then(Driver::new)
             .transpose()?
             .map(Arc::new);
         let (grpc_traces, grpc_metrics, grpc_logs) = match driver.as_deref() {
-            Some(driver) => grpc_exporters(&config, delivery, protocols, default_endpoint, driver)?,
+            Some(driver) => grpc_exporters(
+                &config,
+                delivery,
+                protocols,
+                defaults.for_protocol(Protocol::Grpc),
+                driver,
+            )?,
             None => OtlpExporters::default(),
         };
         let resource = telemetry_resource(config.service_name, config.resources);

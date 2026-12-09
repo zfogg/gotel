@@ -128,7 +128,9 @@ async runtime. It starts signals with a shared or signal-specific OTLP endpoint
 or an explicit `OTEL_TRACES_EXPORTER=otlp`, `OTEL_METRICS_EXPORTER=otlp`, or
 `OTEL_LOGS_EXPORTER=otlp` selection. Applications that ship with a collector
 can use `Runtime::start_with_default_endpoint` so standard environment endpoints
-take precedence. Use `gotel::process::Span` for unprefixed, explicitly
+take precedence. If the collector listens on different ports for HTTP and gRPC,
+use `Runtime::start_with_transport_defaults` to select the fallback per signal
+after resolving its protocol. Use `gotel::process::Span` for unprefixed, explicitly
 parented operation spans with optional correlated error records.
 
 `gotel::propagation::TraceHeaders` carries W3C trace context across application

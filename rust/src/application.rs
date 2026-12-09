@@ -1,6 +1,6 @@
 #[cfg(feature = "otlp")]
 use crate::{
-    otlp_env::{self, Signal},
+    otlp_env::{self, EndpointDefaults, Signal},
     payload::{PayloadClient, PayloadCounters, Signal as PayloadSignal},
     DeliveryConfig, PayloadStats,
 };
@@ -205,14 +205,14 @@ impl Application {
         config: ApplicationConfig,
         delivery: DeliveryConfig,
     ) -> Result<Self, InitError> {
-        Self::otlp_selected(config, delivery, false, None)
+        Self::otlp_selected(config, delivery, false, EndpointDefaults::default())
     }
 
     pub(crate) fn otlp_selected(
         config: ApplicationConfig,
         delivery: DeliveryConfig,
         explicit_only: bool,
-        default_endpoint: Option<&str>,
+        defaults: EndpointDefaults<'_>,
     ) -> Result<Self, InitError> {
         let [traces, metrics, logs] = Signal::ALL.map(|signal| {
             if signal.enabled(&config, explicit_only) {
@@ -224,14 +224,14 @@ impl Application {
         let protocols = [traces?, metrics?, logs?];
         #[cfg(feature = "otlp-grpc")]
         if protocols.contains(&Some(Protocol::Grpc)) {
-            return Self::otlp_mixed(config, delivery, protocols, default_endpoint);
+            return Self::otlp_mixed(config, delivery, protocols, defaults);
         }
         #[cfg(not(feature = "otlp-grpc"))]
         if protocols.contains(&Some(Protocol::Grpc)) {
             return Err("OTLP gRPC requires the otlp-grpc feature".into());
         }
         delivery.validate()?;
-        let (exporters, payload) = http_exporters(&config, delivery, protocols, default_endpoint)?;
+        let (exporters, payload) = http_exporters(&config, delivery, protocols, defaults)?;
         let names = Namer::new(config.service_name.clone())?;
         let resource = telemetry_resource(config.service_name, config.resources);
         Ok(Self::with_otlp_exporters(
@@ -331,7 +331,7 @@ pub(crate) fn http_exporters(
     config: &ApplicationConfig,
     delivery: DeliveryConfig,
     protocols: [Option<Protocol>; 3],
-    default_endpoint: Option<&str>,
+    defaults: EndpointDefaults<'_>,
 ) -> Result<(OtlpExporters, Option<Arc<PayloadCounters>>), InitError> {
     use opentelemetry_otlp::{WithExportConfig, WithHttpConfig};
     let payload = Arc::new(PayloadCounters::default());
@@ -343,19 +343,24 @@ pub(crate) fn http_exporters(
                     if protocol == Protocol::HttpJson && delivery.max_request_bytes.is_some() {
                         return Err("OTLP request byte splitting requires HTTP/protobuf".into());
                     }
+                    let endpoint = signal.endpoint_override(
+                        config.endpoint.as_deref(),
+                        defaults.for_protocol(protocol),
+                    );
+                    let bypass_proxy = config.bypass_proxy
+                        || (config.endpoint.is_none()
+                            && endpoint
+                                .is_some_and(|fallback| defaults.bypass_http_proxy(fallback)));
                     let mut builder = opentelemetry_otlp::$exporter::builder()
                         .with_http()
                         .with_protocol(protocol)
                         .with_http_client(PayloadClient {
-                            inner: signal
-                                .http_client(config.bypass_proxy, delivery.request_timeout)?,
+                            inner: signal.http_client(bypass_proxy, delivery.request_timeout)?,
                             signal: PayloadSignal::$signal,
                             max_bytes: delivery.max_request_bytes,
                             counters: Arc::clone(&payload),
                         });
-                    if let Some(base) =
-                        signal.endpoint_override(config.endpoint.as_deref(), default_endpoint)
-                    {
+                    if let Some(base) = endpoint {
                         builder = builder.with_endpoint(signal_endpoint(base, signal.path())?);
                     }
                     if let Some(timeout) = delivery.request_timeout {
