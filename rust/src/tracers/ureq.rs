@@ -2,29 +2,17 @@
 use super::observer::Observer;
 use crate::{Application, NamingError, Outcome};
 use opentelemetry::{
-    propagation::{Injector, TextMapPropagator},
     trace::{SpanKind, TraceContextExt},
     Context, KeyValue,
 };
-use opentelemetry_sdk::propagation::TraceContextPropagator;
 use ureq::{http::StatusCode, RequestBuilder};
 
 /// Populate W3C trace headers. Use an agent with redirects disabled unless the
 /// caller has ensured that the receiving origin may see this context.
 pub fn inject<B>(request: RequestBuilder<B>, parent: &Context) -> RequestBuilder<B> {
-    struct Request<'a>(&'a mut ureq::http::HeaderMap);
-    impl Injector for Request<'_> {
-        fn set(&mut self, key: &str, value: String) {
-            let name = ureq::http::HeaderName::from_bytes(key.as_bytes());
-            let value = ureq::http::HeaderValue::try_from(value);
-            if let (Ok(name), Ok(value)) = (name, value) {
-                self.0.insert(name, value);
-            }
-        }
-    }
     let mut request = request;
     if let Some(headers) = request.headers_mut() {
-        TraceContextPropagator::new().inject_context(parent, &mut Request(headers));
+        crate::propagation::inject_trace_context(parent, headers);
     }
     request
 }

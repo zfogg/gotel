@@ -20,6 +20,8 @@ mod outcome;
 mod payload;
 #[cfg(feature = "process")]
 pub mod process;
+#[cfg(feature = "process-metrics")]
+pub mod process_metrics;
 /// W3C trace context carriers.
 pub mod propagation;
 #[cfg(feature = "sql")]

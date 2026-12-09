@@ -9,7 +9,7 @@ use std::{
 };
 
 use opentelemetry::{
-    logs::{LogRecord, Logger, LoggerProvider, Severity},
+    logs::{LoggerProvider, Severity},
     metrics::{Meter, MeterProvider},
     trace::{Link, SpanKind, Status, TraceContextExt, Tracer, TracerProvider},
     Context, KeyValue,
@@ -18,6 +18,10 @@ use opentelemetry::{
 use crate::{
     otlp_env::EndpointDefaults, Application, ApplicationConfig, DeliveryConfig, InitError,
 };
+
+mod instrumentation;
+pub mod metrics;
+pub use instrumentation::{Instrumentation, Operation};
 
 static APPLICATION: OnceLock<Application> = OnceLock::new();
 static STARTUP: Mutex<()> = Mutex::new(());
@@ -160,6 +164,51 @@ pub fn application() -> Option<&'static Application> {
     APPLICATION.get()
 }
 
+/// Return whether process telemetry providers have been initialized.
+pub fn enabled() -> bool {
+    application().is_some()
+}
+
+/// Report whether a configured or default collector can be used for a short command.
+///
+/// Explicit application or OTEL endpoints bypass the probe. Only literal loopback
+/// defaults are probed; remote or nonliteral defaults are left to the exporter.
+/// Long-lived processes should start their providers without probing.
+pub fn collector_available(
+    config: &ApplicationConfig,
+    defaults: &[&str],
+    timeout: Duration,
+) -> bool {
+    use std::net::{IpAddr, SocketAddr, TcpStream};
+
+    if crate::otlp_env::sdk_disabled() {
+        return false;
+    }
+    if config.endpoint.is_some()
+        || crate::otlp_env::Signal::ALL
+            .iter()
+            .any(|signal| signal.has_setting("ENDPOINT"))
+    {
+        return true;
+    }
+    defaults.iter().any(|endpoint| {
+        let Ok(url) = url::Url::parse(endpoint) else {
+            return true;
+        };
+        let ip = match url.host() {
+            Some(url::Host::Ipv4(ip)) => IpAddr::V4(ip),
+            Some(url::Host::Ipv6(ip)) => IpAddr::V6(ip),
+            _ => return true,
+        };
+        if !ip.is_loopback() {
+            return true;
+        }
+        url.port_or_known_default().is_some_and(|port| {
+            TcpStream::connect_timeout(&SocketAddr::new(ip, port), timeout).is_ok()
+        })
+    })
+}
+
 /// Return a meter for the caller's instrumentation scope.
 pub fn meter(scope: &'static str) -> Option<Meter> {
     Some(application()?.meter_provider().meter(scope))
@@ -261,14 +310,14 @@ impl Span {
                 span.set_status(Status::error(error));
                 if let (Some(app), Some(event)) = (application(), self.1) {
                     let logger = app.logger_provider().logger("gotel/process");
-                    let mut record = logger.create_log_record();
-                    record.set_event_name(event);
-                    record.set_body(error.into());
-                    record.set_severity_number(Severity::Error);
-                    record.add_attribute("error.type", error);
-                    let sc = span.span_context();
-                    record.set_trace_context(sc.trace_id(), sc.span_id(), Some(sc.trace_flags()));
-                    logger.emit(record);
+                    instrumentation::emit_event(
+                        &logger,
+                        &context,
+                        Severity::Error,
+                        event,
+                        error,
+                        &[KeyValue::new("error.type", error)],
+                    );
                 }
             }
             span.end();

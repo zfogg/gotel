@@ -60,6 +60,10 @@ impl Signal {
         }
     }
 
+    pub(crate) fn has_setting(self, key: &str) -> bool {
+        self.value(key).is_some()
+    }
+
     fn value(self, suffix: &str) -> Option<String> {
         configured_env(&format!("OTEL_EXPORTER_OTLP_{}_{suffix}", self.upper()))
             .or_else(|| configured_env(&format!("OTEL_EXPORTER_OTLP_{suffix}")))
@@ -191,7 +195,7 @@ struct TlsMaterial {
     identity: Option<(Vec<u8>, Vec<u8>)>,
 }
 
-fn sdk_disabled() -> bool {
+pub(crate) fn sdk_disabled() -> bool {
     configured_env("OTEL_SDK_DISABLED").is_some_and(|value| value.eq_ignore_ascii_case("true"))
 }
 

@@ -14,8 +14,10 @@ sql = ["dep:sequel", "dep:serde_json"]
 otlp = ["dep:async-trait", "dep:opentelemetry-http", "dep:opentelemetry-otlp", "dep:opentelemetry-proto", "dep:prost", "dep:reqwest"]
 otlp-grpc = ["otlp", "dep:tokio", "opentelemetry-otlp/grpc-tonic", "opentelemetry-otlp/tls-aws-lc", "opentelemetry-otlp/tls-roots", "opentelemetry-otlp/tls-webpki-roots", "opentelemetry-otlp/gzip-tonic", "opentelemetry-otlp/zstd-tonic", "dep:tonic"]
 process = ["otlp"]
-http-reqwest = ["dep:reqwest"]
-http-ureq = ["dep:ureq"]
+process-metrics = ["dep:libc", "dep:windows-sys"]
+http-headers = ["dep:http"]
+http-reqwest = ["dep:reqwest", "http-headers"]
+http-ureq = ["dep:ureq", "http-headers"]
 tracing = ["dep:tracing", "dep:tracing-opentelemetry", "dep:tracing-subscriber", "dep:opentelemetry-appender-tracing"]
 http-axum = ["dep:axum", "dep:http-body", "dep:pin-project-lite"]
 db-sqlx = ["sql", "dep:sqlx", "dep:futures-core", "dep:pin-project-lite"]
@@ -43,6 +45,7 @@ tracing = { version = "0.1", default-features = false, features = ["std"], optio
 tracing-opentelemetry = { version = "0.34.0", default-features = false, optional = true }
 tracing-subscriber = { version = "0.3", default-features = false, features = ["registry", "std"], optional = true }
 opentelemetry-appender-tracing = { version = "0.33.1", default-features = false, optional = true }
+http = { version = "1", optional = true }
 http-body = { version = "1", optional = true }
 pin-project-lite = { version = "0.2", optional = true }
 sqlx = { version = "0.8.6", default-features = false, optional = true }
@@ -56,6 +59,12 @@ futures-core = { version = "0.3", optional = true }
 tokio = { version = "1", features = ["rt-multi-thread", "net", "time"], optional = true }
 
 tonic = { version = "0.14.1", default-features = false, features = ["transport", "tls-aws-lc", "tls-webpki-roots"], optional = true }
+
+[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
+libc = { version = "0.2", optional = true }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", optional = true, features = ["Win32_Foundation", "Win32_System_ProcessStatus", "Win32_System_Threading"] }
 
 [dev-dependencies]
 serde_json = "1"
