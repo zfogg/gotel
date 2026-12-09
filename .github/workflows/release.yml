@@ -44,9 +44,6 @@ jobs:
 
   c-libraries:
     needs: validate
-    concurrency:
-      group: release-build-${{ github.repository }}-${{ needs.validate.outputs.tag }}
-      cancel-in-progress: false
     runs-on: ${{ matrix.runner }}
     strategy:
       fail-fast: false
@@ -158,9 +155,6 @@ jobs:
 
   typescript:
     needs: validate
-    concurrency:
-      group: release-build-${{ github.repository }}-${{ needs.validate.outputs.tag }}
-      cancel-in-progress: false
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -189,9 +183,6 @@ jobs:
 
   go-source:
     needs: validate
-    concurrency:
-      group: release-build-${{ github.repository }}-${{ needs.validate.outputs.tag }}
-      cancel-in-progress: false
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -204,9 +195,6 @@ jobs:
 
   python:
     needs: validate
-    concurrency:
-      group: release-build-${{ github.repository }}-${{ needs.validate.outputs.tag }}
-      cancel-in-progress: false
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -241,9 +229,6 @@ jobs:
 
   rust:
     needs: validate
-    concurrency:
-      group: release-build-${{ github.repository }}-${{ needs.validate.outputs.tag }}
-      cancel-in-progress: false
     runs-on: ${{ matrix.runner }}
     strategy:
       fail-fast: false
