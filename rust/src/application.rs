@@ -67,6 +67,10 @@ impl Application {
     pub fn logger_provider(&self) -> &SdkLoggerProvider {
         &self.logger
     }
+    /// Qualify a source-owned operation or adapter namespace.
+    pub fn span_name(&self, name: &'static str) -> Result<String, NamingError> {
+        self.names.name(name)
+    }
     /// Start a source-named operation with explicit causal parentage.
     pub fn operation(
         &self,
@@ -93,6 +97,21 @@ impl Application {
             self.tracer.tracer("gotel/sql"),
             self.meter.meter("gotel/sql"),
             Namer::new(prefix)?,
+            dialect,
+            namespace.into(),
+        ))
+    }
+    #[cfg(feature = "sql")]
+    /// Create a database tracer under this application's span namespace.
+    pub fn application_database(
+        &self,
+        dialect: sequel::Dialect,
+        namespace: impl Into<String>,
+    ) -> Result<crate::SqlTracer, NamingError> {
+        Ok(crate::SqlTracer::new(
+            self.tracer.tracer("gotel/sql"),
+            self.meter.meter("gotel/sql"),
+            self.names.clone(),
             dialect,
             namespace.into(),
         ))

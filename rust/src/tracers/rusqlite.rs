@@ -15,6 +15,18 @@ pub struct Connection<C> {
     policy: SqlPolicy,
 }
 impl<C: Borrow<rusqlite::Connection>> Connection<C> {
+    /// Create an adapter under the application's configured span namespace.
+    pub fn for_application(
+        inner: C,
+        app: &Application,
+        namespace: &str,
+    ) -> Result<Self, NamingError> {
+        Ok(Self {
+            inner,
+            tracer: app.application_database(sequel::Dialect::Sqlite, namespace)?,
+            policy: SqlPolicy::default(),
+        })
+    }
     /// Create an adapter with the SQLite dialect forced by the actual driver.
     pub fn new(
         inner: C,
