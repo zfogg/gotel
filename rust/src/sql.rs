@@ -1,4 +1,4 @@
-use crate::{operation::QueryMetrics, Namer, Operation, Outcome};
+use crate::{operation::OperationMetrics, Namer, Operation, Outcome};
 use opentelemetry::{
     metrics::{Counter, Histogram, Meter},
     trace::{FutureExt, SpanKind, TraceContextExt, Tracer},
@@ -178,7 +178,7 @@ impl SqlTracer {
             .start_with_context(&self.tracer, parent);
         Operation::new(
             parent.with_span(span),
-            Some(QueryMetrics {
+            Some(OperationMetrics {
                 duration: self.duration.clone(),
                 count: self.count.clone(),
             }),

@@ -1,0 +1,247 @@
+use crate::Application;
+use opentelemetry_sdk::error::{OTelSdkError, OTelSdkResult};
+use std::{
+    sync::mpsc::{self, Receiver, RecvTimeoutError},
+    thread,
+    time::Duration,
+};
+
+/// A pending drain of the application's owned OpenTelemetry providers.
+///
+/// Dropping this handle leaves the drain running. The process must remain
+/// alive until it completes if the buffered records are needed.
+pub struct Shutdown {
+    done: Receiver<OTelSdkResult>,
+}
+
+impl Shutdown {
+    pub(crate) fn start(app: Application) -> std::io::Result<Self> {
+        let (report, done) = mpsc::sync_channel(1);
+        thread::Builder::new()
+            .name("gotel-shutdown".into())
+            .spawn(move || {
+                let _ = report.send(app.shutdown());
+            })?;
+        Ok(Self { done })
+    }
+
+    /// Wait at most the supplied duration. A timeout leaves the drain in progress.
+    pub fn wait(self, timeout: Duration) -> OTelSdkResult {
+        match self.done.recv_timeout(timeout) {
+            Ok(result) => result,
+            Err(RecvTimeoutError::Timeout) => Err(OTelSdkError::Timeout(timeout)),
+            Err(RecvTimeoutError::Disconnected) => Err(OTelSdkError::InternalFailure(
+                "telemetry shutdown worker stopped without a result".into(),
+            )),
+        }
+    }
+}
+
+/// Explicit trace and log batch limits applied to the SDK's nonblocking queues.
+#[cfg(feature = "otlp")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BatchDelivery {
+    /// Maximum queued records before new records are dropped.
+    pub queue_records: usize,
+    /// Maximum records in each export request.
+    pub batch_records: usize,
+    /// Maximum periodic wait before a partial batch is exported.
+    pub interval: Duration,
+}
+
+/// Overrides for the SDK's background trace, log and metric workers.
+#[cfg(feature = "otlp")]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DeliveryConfig {
+    /// Overrides for finished spans.
+    pub traces: Option<BatchDelivery>,
+    /// Overrides for emitted log records.
+    pub logs: Option<BatchDelivery>,
+    /// Period between metric collections.
+    pub metric_interval: Option<Duration>,
+    /// Timeout for a single OTLP request.
+    pub request_timeout: Option<Duration>,
+    /// Maximum encoded bytes per uncompressed OTLP/HTTP protobuf request.
+    /// Oversized batches split at record boundaries. A record that cannot fit
+    /// by itself is counted and skipped.
+    pub max_request_bytes: Option<usize>,
+}
+
+#[cfg(feature = "otlp")]
+impl DeliveryConfig {
+    pub(crate) fn validate(self) -> Result<(), crate::InitError> {
+        if self.max_request_bytes == Some(0) {
+            return Err("OpenTelemetry request byte limit must be positive".into());
+        }
+        for (signal, settings) in [("trace", self.traces), ("log", self.logs)] {
+            if let Some(batch) = settings {
+                if batch.batch_records == 0
+                    || batch.batch_records > batch.queue_records
+                    || batch.interval.is_zero()
+                {
+                    return Err(format!("invalid OpenTelemetry {signal} batch limits").into());
+                }
+            }
+        }
+        for (name, timeout) in [
+            ("metric interval", self.metric_interval),
+            ("request timeout", self.request_timeout),
+        ] {
+            if timeout.is_some_and(|value| value.is_zero()) {
+                return Err(format!("OpenTelemetry {name} must be positive").into());
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use opentelemetry_sdk::{
+        logs::SdkLoggerProvider,
+        metrics::SdkMeterProvider,
+        trace::{SdkTracerProvider, SpanData, SpanProcessor},
+    };
+    use std::sync::Mutex;
+
+    #[derive(Debug)]
+    struct PausedShutdown {
+        started: mpsc::Sender<()>,
+        resume: Mutex<Receiver<()>>,
+        finished: mpsc::Sender<()>,
+    }
+
+    impl SpanProcessor for PausedShutdown {
+        fn on_start(&self, _: &mut opentelemetry_sdk::trace::Span, _: &opentelemetry::Context) {}
+
+        fn on_end(&self, _: SpanData) {}
+
+        fn force_flush(&self) -> OTelSdkResult {
+            Ok(())
+        }
+
+        fn shutdown_with_timeout(&self, timeout: Duration) -> OTelSdkResult {
+            self.started.send(()).unwrap();
+            self.resume
+                .lock()
+                .unwrap()
+                .recv_timeout(timeout)
+                .map_err(|_| OTelSdkError::Timeout(timeout))?;
+            self.finished.send(()).unwrap();
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn deadline_does_not_cancel_an_in_progress_drain() {
+        let (started, started_rx) = mpsc::channel();
+        let (resume, resume_rx) = mpsc::channel();
+        let (finished, finished_rx) = mpsc::channel();
+        let tracer = SdkTracerProvider::builder()
+            .with_span_processor(PausedShutdown {
+                started,
+                resume: Mutex::new(resume_rx),
+                finished,
+            })
+            .build();
+        let app = Application::with_providers(
+            "shutdown-test",
+            tracer,
+            SdkMeterProvider::default(),
+            SdkLoggerProvider::builder().build(),
+        )
+        .unwrap();
+
+        let draining = app.begin_shutdown().unwrap();
+        started_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert!(matches!(
+            draining.wait(Duration::ZERO),
+            Err(OTelSdkError::Timeout(duration)) if duration.is_zero()
+        ));
+        resume.send(()).unwrap();
+        finished_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+    }
+
+    #[derive(Debug)]
+    struct StalledExporter {
+        started: mpsc::Sender<()>,
+        resume: Mutex<Option<Receiver<()>>>,
+    }
+
+    impl opentelemetry_sdk::trace::SpanExporter for StalledExporter {
+        async fn export(&self, _: Vec<SpanData>) -> OTelSdkResult {
+            let resume = self.resume.lock().unwrap().take();
+            if let Some(resume) = resume {
+                self.started.send(()).unwrap();
+                resume
+                    .recv_timeout(Duration::from_secs(5))
+                    .map_err(|_| OTelSdkError::Timeout(Duration::from_secs(5)))?;
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_saturated_export_queue_does_not_block_producers() {
+        use opentelemetry::{
+            trace::{Span, Tracer, TracerProvider},
+            Context,
+        };
+        use opentelemetry_sdk::trace::{BatchConfigBuilder, BatchSpanProcessor};
+        let (started, started_rx) = mpsc::channel();
+        let (resume, resume_rx) = mpsc::channel();
+        let processor = BatchSpanProcessor::builder(StalledExporter {
+            started,
+            resume: Mutex::new(Some(resume_rx)),
+        })
+        .with_batch_config(
+            BatchConfigBuilder::default()
+                .with_max_queue_size(2)
+                .with_max_export_batch_size(1)
+                .with_scheduled_delay(Duration::from_secs(60))
+                .build(),
+        )
+        .build();
+        let app = Application::with_providers(
+            "saturation-test",
+            SdkTracerProvider::builder()
+                .with_span_processor(processor)
+                .build(),
+            SdkMeterProvider::default(),
+            SdkLoggerProvider::builder().build(),
+        )
+        .unwrap();
+        let tracer = app.tracer_provider().tracer("test");
+        tracer.start_with_context("started", &Context::new()).end();
+        started_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+
+        let (produced, produced_rx) = mpsc::channel();
+        let producers: Vec<_> = (0..4)
+            .map(|_| {
+                let tracer = tracer.clone();
+                let produced = produced.clone();
+                thread::spawn(move || {
+                    for _ in 0..64 {
+                        tracer.start_with_context("overflow", &Context::new()).end();
+                    }
+                    produced.send(()).unwrap();
+                })
+            })
+            .collect();
+        let finished_before_export =
+            (0..4).all(|_| produced_rx.recv_timeout(Duration::from_secs(3)).is_ok());
+        resume.send(()).unwrap();
+        for producer in producers {
+            producer.join().unwrap();
+        }
+        app.begin_shutdown()
+            .unwrap()
+            .wait(Duration::from_secs(5))
+            .unwrap();
+        assert!(
+            finished_before_export,
+            "producer waited for the stalled exporter"
+        );
+    }
+}

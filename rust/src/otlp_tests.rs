@@ -11,93 +11,197 @@ use std::{
     net::TcpListener,
     sync::{
         atomic::{AtomicBool, Ordering},
-        Arc, Mutex,
+        Arc,
     },
     time::{Duration, Instant},
 };
 
+pub(crate) struct TestHttpCollector {
+    pub(crate) endpoint: String,
+    done: Arc<AtomicBool>,
+    worker: std::thread::JoinHandle<Vec<(String, Vec<u8>)>>,
+}
+
+impl TestHttpCollector {
+    pub(crate) fn start() -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let done = Arc::new(AtomicBool::new(false));
+        let stopped = done.clone();
+        let worker = std::thread::spawn(move || {
+            let mut requests = Vec::new();
+            let deadline = Instant::now() + Duration::from_secs(30);
+            while !stopped.load(Ordering::Relaxed) && Instant::now() < deadline {
+                let (mut stream, _) = match listener.accept() {
+                    Ok(connection) => connection,
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                        continue;
+                    }
+                    Err(e) => panic!("collector accept: {e}"),
+                };
+                stream.set_nonblocking(false).unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
+                let mut header = Vec::new();
+                while !header.ends_with(b"\r\n\r\n") {
+                    assert!(header.len() < 65536);
+                    let mut byte = [0];
+                    stream.read_exact(&mut byte).unwrap();
+                    header.push(byte[0]);
+                }
+                let header = String::from_utf8(header).unwrap();
+                let path = header
+                    .lines()
+                    .next()
+                    .unwrap()
+                    .split_whitespace()
+                    .nth(1)
+                    .unwrap()
+                    .to_owned();
+                let length: usize = header
+                    .lines()
+                    .find_map(|line| {
+                        let (name, value) = line.split_once(':')?;
+                        name.eq_ignore_ascii_case("content-length")
+                            .then(|| value.trim().parse().unwrap())
+                    })
+                    .unwrap();
+                assert!(length <= 8 * 1024 * 1024);
+                let mut body = vec![0; length];
+                stream.read_exact(&mut body).unwrap();
+                requests.push((path, body));
+                stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/x-protobuf\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+            }
+            requests
+        });
+        Self {
+            endpoint: format!("http://{address}"),
+            done,
+            worker,
+        }
+    }
+
+    pub(crate) fn stop(self) -> Vec<(String, Vec<u8>)> {
+        self.done.store(true, Ordering::Relaxed);
+        self.worker.join().unwrap()
+    }
+}
+
 #[test]
 fn exports_all_signals_to_prefixed_endpoint() {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let address = listener.local_addr().unwrap();
-    listener.set_nonblocking(true).unwrap();
-    let done = Arc::new(AtomicBool::new(false));
-    let received = Arc::new(Mutex::new(Vec::new()));
-    let stopped = done.clone();
-    let requests = received.clone();
-    let collector = std::thread::spawn(move || {
-        let deadline = Instant::now() + Duration::from_secs(30);
-        while !stopped.load(Ordering::Relaxed) && Instant::now() < deadline {
-            let (mut stream, _) = match listener.accept() {
-                Ok(connection) => connection,
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                    std::thread::sleep(Duration::from_millis(5));
-                    continue;
-                }
-                Err(e) => panic!("collector accept: {e}"),
-            };
-            stream.set_nonblocking(false).unwrap();
-            stream
-                .set_read_timeout(Some(Duration::from_secs(5)))
-                .unwrap();
-            let mut header = Vec::new();
-            while !header.ends_with(b"\r\n\r\n") {
-                assert!(header.len() < 65536);
-                let mut byte = [0];
-                stream.read_exact(&mut byte).unwrap();
-                header.push(byte[0]);
-            }
-            let header = String::from_utf8(header).unwrap();
-            let path = header
-                .lines()
-                .next()
-                .unwrap()
-                .split_whitespace()
-                .nth(1)
-                .unwrap()
-                .to_owned();
-            let length: usize = header
-                .lines()
-                .find_map(|line| {
-                    let (name, value) = line.split_once(':')?;
-                    name.eq_ignore_ascii_case("content-length")
-                        .then(|| value.trim().parse().unwrap())
-                })
-                .unwrap();
-            assert!(length <= 8 * 1024 * 1024);
-            let mut body = vec![0; length];
-            stream.read_exact(&mut body).unwrap();
-            requests.lock().unwrap().push((path, body));
-            stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/x-protobuf\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
-        }
-    });
+    let collector = TestHttpCollector::start();
     let mut config = ApplicationConfig::new("rust-export-test");
-    config.endpoint = Some(format!("http://{address}/collector"));
+    config.endpoint = Some(format!("{}/collector", collector.endpoint));
     config.bypass_proxy = true;
-    let app = Application::otlp(config).unwrap();
-    let db = app
-        .database("storage.sqlite", sequel::Dialect::Sqlite, "test")
-        .unwrap();
-    db.query(
-        &Context::new(),
-        Query::new("Read", "SELECT 'PRIVATE_LITERAL'"),
-        || Ok::<_, ()>(()),
+    let batch = BatchDelivery {
+        queue_records: 32,
+        batch_records: 1,
+        interval: Duration::from_secs(60),
+    };
+    let app = Application::otlp_with_delivery(
+        config,
+        DeliveryConfig {
+            traces: Some(batch),
+            logs: Some(batch),
+            metric_interval: Some(Duration::from_secs(60)),
+            request_timeout: Some(Duration::from_secs(5)),
+            max_request_bytes: Some(1024 * 1024),
+        },
     )
     .unwrap();
+    #[cfg(feature = "sql")]
+    {
+        let db = app
+            .database("storage.sqlite", sequel::Dialect::Sqlite, "test")
+            .unwrap();
+        db.query(
+            &Context::new(),
+            Query::new("Read", "SELECT 'PRIVATE_LITERAL'"),
+            || Ok::<_, ()>(()),
+        )
+        .unwrap();
+    }
+    #[cfg(not(feature = "sql"))]
+    app.operation(
+        &Context::new(),
+        "Read",
+        opentelemetry::trace::SpanKind::Internal,
+    )
+    .unwrap()
+    .finish(Outcome::Success, None);
     app.meter_provider()
         .meter("test")
         .u64_counter("test.counter")
         .build()
         .add(1, &[]);
     let logger = app.logger_provider().logger("test");
-    let mut record = logger.create_log_record();
-    record.set_body("safe structured log".into());
-    logger.emit(record);
-    app.force_flush().unwrap();
-    app.shutdown().unwrap();
-    done.store(true, Ordering::Relaxed);
-    collector.join().unwrap();
-    let requests = received.lock().unwrap();
+    for ordinal in 0..2 {
+        let mut record = logger.create_log_record();
+        record.set_body(format!("safe structured log {ordinal}").into());
+        logger.emit(record);
+    }
+    app.begin_shutdown()
+        .unwrap()
+        .wait(Duration::from_secs(10))
+        .unwrap();
+    let mut config = ApplicationConfig::new("split-test");
+    config.endpoint = Some(format!("{}/split", collector.endpoint));
+    config.bypass_proxy = true;
+    config.signals = OtlpSignals {
+        traces: false,
+        metrics: false,
+        logs: true,
+    };
+    let split = Application::otlp_with_delivery(
+        config,
+        DeliveryConfig {
+            logs: Some(BatchDelivery {
+                queue_records: 16,
+                batch_records: 8,
+                interval: Duration::from_secs(60),
+            }),
+            max_request_bytes: Some(512),
+            ..DeliveryConfig::default()
+        },
+    )
+    .unwrap();
+    split
+        .operation(
+            &Context::new(),
+            "disabled",
+            opentelemetry::trace::SpanKind::Internal,
+        )
+        .unwrap()
+        .finish(Outcome::Success, None);
+    split
+        .meter_provider()
+        .meter("test")
+        .u64_counter("disabled")
+        .build()
+        .add(1, &[]);
+    let logs = split.logger_provider().logger("test");
+    for ordinal in 1..=4 {
+        let mut record = logs.create_log_record();
+        record.set_body("a".repeat(175).into());
+        record.set_timestamp(std::time::UNIX_EPOCH + Duration::from_secs(ordinal));
+        logs.emit(record);
+    }
+    split.force_flush().unwrap();
+    let stats = split.payload_stats().unwrap();
+    assert_eq!(stats.split_requests, 1);
+    assert_eq!(stats.oversized_records, 0);
+    split
+        .begin_shutdown()
+        .unwrap()
+        .wait(Duration::from_secs(10))
+        .unwrap();
+    let requests = collector.stop();
+    assert!(!requests
+        .iter()
+        .any(|(path, _)| { path == "/split/v1/traces" || path == "/split/v1/metrics" }));
     let body = |signal: &str| {
         requests
             .iter()
@@ -112,20 +216,72 @@ fn exports_all_signals_to_prefixed_endpoint() {
     };
     let traces = ExportTraceServiceRequest::decode(body("traces")).unwrap();
     let spans = &traces.resource_spans[0].scope_spans[0].spans;
-    assert_eq!(spans[0].name, "storage.sqlite.Read");
-    assert!(spans[0].attributes.iter().any(|a| a.key == "db.query.text"));
-    assert!(spans[0]
-        .attributes
-        .iter()
-        .any(|a| a.key == "db.query.diagnostics"));
-    assert!(!format!("{traces:?}").contains("PRIVATE_LITERAL"));
+    #[cfg(feature = "sql")]
+    {
+        assert_eq!(spans[0].name, "storage.sqlite.Read");
+        assert!(spans[0].attributes.iter().any(|a| a.key == "db.query.text"));
+        assert!(spans[0]
+            .attributes
+            .iter()
+            .any(|a| a.key == "db.query.diagnostics"));
+        assert!(!format!("{traces:?}").contains("PRIVATE_LITERAL"));
+    }
+    #[cfg(not(feature = "sql"))]
+    assert_eq!(spans[0].name, "rust-export-test.Read");
     let metrics = ExportMetricsServiceRequest::decode(body("metrics")).unwrap();
     assert!(metrics
         .resource_metrics
         .iter()
         .flat_map(|r| &r.scope_metrics)
         .flat_map(|s| &s.metrics)
-        .any(|m| m.name == "gotel.db.query.count"));
-    let logs = ExportLogsServiceRequest::decode(body("logs")).unwrap();
-    assert_eq!(logs.resource_logs[0].scope_logs[0].log_records.len(), 1);
+        .any(|m| m.name == "test.counter"));
+    let batches = requests
+        .iter()
+        .filter(|(path, _)| path == "/collector/v1/logs")
+        .map(|(_, body)| {
+            let logs = ExportLogsServiceRequest::decode(body.as_slice()).unwrap();
+            logs.resource_logs[0].scope_logs[0].log_records.len()
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(batches, [1, 1]);
+    let split_requests = requests.iter().filter(|(path, _)| path == "/split/v1/logs");
+    let mut split_times = Vec::new();
+    for (_, body) in split_requests {
+        assert!(body.len() <= 512);
+        let logs = ExportLogsServiceRequest::decode(body.as_slice()).unwrap();
+        for resource in logs.resource_logs {
+            for scope in resource.scope_logs {
+                split_times.extend(
+                    scope
+                        .log_records
+                        .into_iter()
+                        .map(|record| record.time_unix_nano),
+                );
+            }
+        }
+    }
+    assert_eq!(
+        split_times,
+        [1_000_000_000, 2_000_000_000, 3_000_000_000, 4_000_000_000]
+    );
+}
+
+#[test]
+fn rejects_invalid_export_limits_before_creating_workers() {
+    let batch = BatchDelivery {
+        queue_records: 8,
+        batch_records: 9,
+        interval: Duration::from_secs(1),
+    };
+    let result = Application::otlp_with_delivery(
+        ApplicationConfig::new("invalid-limits"),
+        DeliveryConfig {
+            traces: Some(batch),
+            ..DeliveryConfig::default()
+        },
+    );
+    let Err(error) = result else {
+        panic!("invalid settings started telemetry workers");
+    };
+    assert!(error.to_string().contains("trace batch limits"));
 }
