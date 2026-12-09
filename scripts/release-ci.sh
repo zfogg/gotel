@@ -33,7 +33,7 @@ for linkage in static shared; do
     -DPython3_EXECUTABLE="$(command -v python)" \
     -DCMAKE_C_EXTENSIONS=OFF -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
     -DBUILD_SHARED_LIBS="$shared" \
-    -DGOTEL_BUILD_TESTS=ON -DGOTEL_WITH_SQLITE=ON -DGOTEL_WITH_GRPC=ON "${osx_args[@]}"
+    -DGOTEL_BUILD_TESTS=ON -DGOTEL_WITH_SQLITE=ON -DGOTEL_WITH_GRPC=ON -DSEQUEL_BUILD_CXX=OFF "${osx_args[@]}"
   cmake --build "c/build-$linkage" --parallel 4
   ctest --test-dir "c/build-$linkage" --output-on-failure --parallel 4
   python scripts/package_release.py c \

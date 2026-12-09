@@ -46,9 +46,13 @@ jobs:
     needs: validate
     permissions:
       contents: write
+      id-token: write
+      attestations: write
+      artifact-metadata: write
     uses: zfogg/cxx-github-release-action/.github/workflows/release.yml@8bff01f2ce15f3c4c8301b920b5f40614def7d5b
     with:
       build_script: scripts/release-ci.sh
+      python_version: "3.12"
       release_tag: ${{ needs.validate.outputs.tag }}
       artifact_prefix: release-c
       publish: false
