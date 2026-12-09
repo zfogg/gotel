@@ -46,7 +46,7 @@ jobs:
     needs: validate
     permissions:
       contents: write
-    uses: zfogg/cxx-github-release-action/.github/workflows/release.yml@f7071bde42229b99bdd530f7a30842f1fba9af57
+    uses: zfogg/cxx-github-release-action/.github/workflows/release.yml@8bff01f2ce15f3c4c8301b920b5f40614def7d5b
     with:
       build_script: scripts/release-ci.sh
       release_tag: ${{ needs.validate.outputs.tag }}
