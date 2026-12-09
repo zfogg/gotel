@@ -49,8 +49,11 @@ if(GOTEL_BUILD_TESTS)
 
   add_executable(gotel-test test.c)
   target_link_libraries(gotel-test PRIVATE gotel::testing Threads::Threads)
+  # Assertions stay enabled in optimized test builds, but the public logging
+  # macro must still exercise the optimized source-location policy.
   target_compile_definitions(gotel-test PRIVATE
-    GOTEL_HTTP_FIXTURES="${CMAKE_CURRENT_SOURCE_DIR}/../../testdata/http_names.tsv")
+    GOTEL_HTTP_FIXTURES="${CMAKE_CURRENT_SOURCE_DIR}/../../testdata/http_names.tsv"
+    "$<$<CONFIG:Release,RelWithDebInfo,MinSizeRel>:GOTEL_LOG_SOURCE_ENABLED=0>")
   add_test(NAME gotel-unit COMMAND gotel-test)
   foreach(case http validation sampling context registry concurrency testing)
     add_test(NAME gotel-${case} COMMAND gotel-test --case ${case})
