@@ -6,6 +6,7 @@ else()
 endif()
 
 add_library(gotel::gotel ALIAS gotel)
+target_compile_definitions(gotel PRIVATE "$<$<CONFIG:Debug>:DEBUG_MEMORY>")
 target_compile_features(gotel PUBLIC c_std_23)
 set_target_properties(gotel PROPERTIES
   POSITION_INDEPENDENT_CODE ON
@@ -79,6 +80,7 @@ if(GOTEL_BUILD_CXX)
   endif()
   add_library(gotel_cxx cxx.cpp)
   add_library(gotel::cxx ALIAS gotel_cxx)
+  target_compile_definitions(gotel_cxx PRIVATE "$<$<CONFIG:Debug>:DEBUG_MEMORY>")
 
 cmake_utils_set_explicit_api(gotel_cxx)
 get_target_property(_api_type gotel_cxx TYPE)
