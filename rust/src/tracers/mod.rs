@@ -39,6 +39,8 @@ pub mod rusqlite;
 pub mod sqlx;
 #[cfg(feature = "db-sqlx-09")]
 pub mod sqlx09;
+#[cfg(feature = "db-sqlx-09")]
+pub mod sqlx09_executor;
 #[cfg(all(
     test,
     any(

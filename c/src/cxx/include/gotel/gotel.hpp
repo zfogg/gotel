@@ -79,6 +79,7 @@ public:
     return *this;
   }
   [[nodiscard]] std::expected<scope, error> start(std::size_t operation, const context *parent = nullptr) noexcept;
+  [[nodiscard]] gotel_host_t *native() const noexcept { return native_; }
   [[nodiscard]] otlp_status_t tick() noexcept { return gotel_tick(native_); }
   [[nodiscard]] otlp_status_t drain() noexcept { return gotel_drain(native_); }
 

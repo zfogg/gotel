@@ -217,6 +217,24 @@ fn rusqlite_native_results_errors_and_diagnostics() {
         )
         .unwrap();
     assert_eq!(row, "PRIVATE_VALUE");
+    for (value, count) in [("PRIVATE_VALUE", 1), ("PRIVATE_MISS", 0)] {
+        let rows = db
+            .with_statement::<_, rusqlite::Error>(
+                parent.context(),
+                "NamedRead",
+                "SELECT value FROM items WHERE value = :value OR value = :value",
+                |statement| {
+                    assert_eq!(statement.parameter_count(), 1);
+                    statement
+                        .query_map(rusqlite::named_params! {":value": value}, |row| {
+                            row.get::<_, String>(0)
+                        })?
+                        .collect::<rusqlite::Result<Vec<_>>>()
+                },
+            )
+            .unwrap();
+        assert_eq!(rows.len(), count);
+    }
     let error = db
         .execute(
             parent.context(),
@@ -249,6 +267,18 @@ fn rusqlite_native_results_errors_and_diagnostics() {
         attributes(read, "db.query.diagnostics"),
         Value::Array(opentelemetry::Array::String(vec![]))
     );
+    let named = spans
+        .iter()
+        .filter(|s| s.name == "storage.sqlite.NamedRead")
+        .collect::<Vec<_>>();
+    assert_eq!(named.len(), 2);
+    for span in named {
+        assert_eq!(span.parent_span_id, parent.span_context.span_id());
+        assert_eq!(
+            attributes(span, "operation.outcome"),
+            Value::from("success")
+        );
+    }
     let bad = spans
         .iter()
         .find(|s| s.name == "storage.sqlite.Malformed")
@@ -385,5 +415,172 @@ async fn http_client_server_propagation_route_privacy_and_native_body() {
         attributes(server, "http.response.status_code"),
         Value::I64(200)
     );
+    app.shutdown().unwrap();
+}
+
+#[cfg(feature = "db-sqlx-09")]
+#[tokio::test]
+async fn sqlx09_executor_queries_typed_results_transactions_streams_and_cancellation() {
+    use futures::StreamExt;
+    use sqlx09 as sqlx;
+    use sqlx::{Executor as _, Row};
+    let (app, exporter) = fixture();
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect("sqlite::memory:")
+        .await
+        .unwrap();
+    let tracer = super::sqlx09_executor::Tracer::<sqlx::Sqlite>::new(&app, "storage.sqlite", "test").unwrap();
+    let parent = app
+        .operation(&Context::new(), "Parent", SpanKind::Internal)
+        .unwrap();
+    sqlx::query("CREATE TABLE items (value TEXT)")
+        .execute(tracer.wrap(parent.context(), "Schema", &pool))
+        .await
+        .unwrap();
+    let mut transaction = pool.begin().await.unwrap();
+    let inserted = sqlx::query("INSERT INTO items VALUES (?)")
+        .bind("PRIVATE_VALUE")
+        .execute(tracer.wrap(parent.context(), "Insert", &mut *transaction))
+        .await
+        .unwrap();
+    assert_eq!(inserted.rows_affected(), 1);
+    transaction.commit().await.unwrap();
+    let value: (String,) = sqlx::query_as("SELECT value FROM items WHERE value = ?")
+        .bind("PRIVATE_VALUE")
+        .fetch_one(tracer.wrap(parent.context(), "Read", &pool))
+        .await
+        .unwrap();
+    assert_eq!(value.0, "PRIVATE_VALUE");
+    let mut rows = sqlx::query("SELECT value FROM items").fetch(tracer.wrap(
+        parent.context(),
+        "Stream",
+        &pool,
+    ));
+    assert_eq!(
+        rows.next().await.unwrap().unwrap().get::<String, _>(0),
+        "PRIVATE_VALUE"
+    );
+    assert!(rows.next().await.is_none());
+    drop(rows);
+    let rows = sqlx::query("SELECT value FROM items").fetch(tracer.wrap(
+        parent.context(),
+        "Dropped",
+        &pool,
+    ));
+    drop(rows);
+    let missing = sqlx::query("SELECT value FROM items WHERE 0")
+        .fetch_one(tracer.wrap(parent.context(), "Missing", &pool))
+        .await;
+    assert!(matches!(missing, Err(sqlx::Error::RowNotFound)));
+    let bad = tracer
+        .wrap(parent.context(), "Malformed", &pool)
+        .execute("SELECT 'PRIVATE_UNCLOSED")
+        .await
+        .unwrap_err();
+    assert!(matches!(bad, sqlx::Error::Database(_)));
+    let rows = tracer
+        .wrap(parent.context(), "All", &pool)
+        .fetch_all("SELECT value FROM items")
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), 1);
+    assert!(tracer
+        .wrap(parent.context(), "Optional", &pool)
+        .fetch_optional("SELECT value FROM items WHERE 0")
+        .await
+        .unwrap()
+        .is_none());
+    let mut statements = tracer
+        .wrap(parent.context(), "Many", &pool)
+        .execute_many("SELECT 1; SELECT 2");
+    while let Some(result) = statements.next().await {
+        result.unwrap();
+    }
+    drop(statements);
+    let mut results = tracer
+        .wrap(parent.context(), "Mixed", &pool)
+        .fetch_many("SELECT 1");
+    while let Some(result) = results.next().await {
+        result.unwrap();
+    }
+    drop(results);
+    let statement = tracer
+        .wrap(parent.context(), "Prepare", &pool)
+        .prepare(sqlx::SqlSafeStr::into_sql_str("SELECT ?"))
+        .await
+        .unwrap();
+    drop(statement);
+    let description = tracer
+        .wrap(parent.context(), "Describe", &pool)
+        .describe(sqlx::SqlSafeStr::into_sql_str("SELECT 1"))
+        .await
+        .unwrap();
+    assert_eq!(description.columns().len(), 1);
+    let hidden = tracer.clone().with_policy(super::SqlPolicy {
+        omit_query_text: true,
+        ..Default::default()
+    });
+    let row = hidden
+        .wrap(parent.context(), "Hidden", &pool)
+        .fetch_one("SELECT 'PRIVATE_LITERAL'")
+        .await
+        .unwrap();
+    assert_eq!(row.get::<String, _>(0), "PRIVATE_LITERAL");
+    let bounded = tracer.with_policy(super::SqlPolicy {
+        max_work_units: 1,
+        ..Default::default()
+    });
+    bounded
+        .wrap(parent.context(), "Budget", &pool)
+        .execute("SELECT 'PRIVATE_LIMIT'")
+        .await
+        .unwrap();
+    parent.finish(Outcome::Success, None);
+    app.force_flush().unwrap();
+    let spans = exporter.get_finished_spans().unwrap();
+    assert_private(&spans);
+    for operation in ["Hidden", "Budget"] {
+        let span = spans
+            .iter()
+            .find(|s| s.name == format!("storage.sqlite.{operation}"))
+            .unwrap();
+        assert!(!span
+            .attributes
+            .iter()
+            .any(|a| a.key.as_str() == "db.query.text"));
+        assert_eq!(
+            attributes(span, "operation.outcome"),
+            Value::from("success")
+        );
+    }
+    assert_eq!(
+        attributes(
+            spans
+                .iter()
+                .find(|s| s.name == "storage.sqlite.Dropped")
+                .unwrap(),
+            "operation.outcome"
+        ),
+        Value::from("cancelled")
+    );
+    assert_eq!(
+        attributes(
+            spans
+                .iter()
+                .find(|s| s.name == "storage.sqlite.Missing")
+                .unwrap(),
+            "operation.outcome"
+        ),
+        Value::from("error")
+    );
+    let parent = spans.iter().find(|s| s.name == "adapter.Parent").unwrap();
+    for span in spans
+        .iter()
+        .filter(|s| s.name.starts_with("storage.sqlite."))
+    {
+        assert_eq!(span.parent_span_id, parent.span_context.span_id());
+    }
+    pool.close().await;
     app.shutdown().unwrap();
 }

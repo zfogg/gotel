@@ -1,4 +1,4 @@
-//! rusqlite 0.43 execute, batch and typed single-row instrumentation.
+//! rusqlite 0.43 execute, batch, cached statement and typed single-row instrumentation.
 //!
 //! Parameter objects and row callbacks are passed directly to rusqlite. Native
 //! errors are returned intact. Wrap `&*transaction` to keep native transaction
@@ -6,12 +6,36 @@
 use super::SqlPolicy;
 use crate::{Application, NamingError, SqlTracer};
 use opentelemetry::Context;
-use std::borrow::Borrow;
+use std::{borrow::Borrow, sync::Arc};
+
+/// Shared instrumentation for independent connections and transactions.
+#[derive(Clone)]
+pub struct Tracer(Arc<SqlTracer>);
+
+impl Tracer {
+    /// Build SQLite instrumentation for a stable operation prefix and namespace.
+    pub fn new(app: &Application, prefix: &str, namespace: &str) -> Result<Self, NamingError> {
+        Ok(Self(Arc::new(app.database(
+            prefix,
+            sequel::Dialect::Sqlite,
+            namespace,
+        )?)))
+    }
+
+    /// Instrument an owned or borrowed native connection.
+    pub fn wrap<C: Borrow<rusqlite::Connection>>(&self, inner: C) -> Connection<C> {
+        Connection {
+            inner,
+            tracer: self.clone(),
+            policy: SqlPolicy::default(),
+        }
+    }
+}
 
 /// An owned or borrowed SQLite connection using Gotel's shared SQL analysis.
 pub struct Connection<C> {
     inner: C,
-    tracer: SqlTracer,
+    tracer: Tracer,
     policy: SqlPolicy,
 }
 impl<C: Borrow<rusqlite::Connection>> Connection<C> {
@@ -23,7 +47,7 @@ impl<C: Borrow<rusqlite::Connection>> Connection<C> {
     ) -> Result<Self, NamingError> {
         Ok(Self {
             inner,
-            tracer: app.application_database(sequel::Dialect::Sqlite, namespace)?,
+            tracer: Tracer(Arc::new(app.application_database(sequel::Dialect::Sqlite, namespace)?)),
             policy: SqlPolicy::default(),
         })
     }
@@ -34,11 +58,7 @@ impl<C: Borrow<rusqlite::Connection>> Connection<C> {
         prefix: &str,
         namespace: &str,
     ) -> Result<Self, NamingError> {
-        Ok(Self {
-            inner,
-            tracer: app.database(prefix, sequel::Dialect::Sqlite, namespace)?,
-            policy: SqlPolicy::default(),
-        })
+        Ok(Tracer::new(app, prefix, namespace)?.wrap(inner))
     }
     /// Configure text collection, optional metadata and native resource budgets.
     pub fn with_policy(mut self, policy: SqlPolicy) -> Self {
@@ -54,6 +74,7 @@ impl<C: Borrow<rusqlite::Connection>> Connection<C> {
         params: P,
     ) -> rusqlite::Result<usize> {
         self.tracer
+            .0
             .query(parent, self.policy.query(operation, sql), || {
                 self.inner.borrow().execute(sql, params)
             })
@@ -66,6 +87,7 @@ impl<C: Borrow<rusqlite::Connection>> Connection<C> {
         sql: &str,
     ) -> rusqlite::Result<()> {
         self.tracer
+            .0
             .query(parent, self.policy.query(operation, sql), || {
                 self.inner.borrow().execute_batch(sql)
             })
@@ -84,10 +106,27 @@ impl<C: Borrow<rusqlite::Connection>> Connection<C> {
         row: F,
     ) -> rusqlite::Result<T> {
         self.tracer
+            .0
             .query(parent, self.policy.query(operation, sql), || {
                 self.inner.borrow().query_row(sql, params, row)
             })
     }
+    /// Run a cached statement and keep its span open through row consumption.
+    pub fn with_statement<T, E: From<rusqlite::Error>>(
+        &self,
+        parent: &Context,
+        operation: &'static str,
+        sql: &str,
+        consume: impl FnOnce(&mut rusqlite::Statement<'_>) -> Result<T, E>,
+    ) -> Result<T, E> {
+        self.tracer
+            .0
+            .query(parent, self.policy.query(operation, sql), || {
+                let mut stmt = self.inner.borrow().prepare_cached(sql)?;
+                consume(&mut stmt)
+            })
+    }
+
     /// Return the original connection, without closing or committing it.
     pub fn into_inner(self) -> C {
         self.inner
