@@ -56,7 +56,11 @@ timeouts, compression and metric temporality. Gotel selects `http/protobuf`
 (the default), `http/json` or `grpc` with the `otlp-grpc` feature. It supports
 PEM files for custom trust and
 client authentication through `CERTIFICATE`, `CLIENT_CERTIFICATE` and
-`CLIENT_KEY`. A programmatic `ApplicationConfig::endpoint` overrides endpoint
+`CLIENT_KEY`. The existing `otlp`, `otlp-grpc`, and `process` features select AWS-LC.
+With default features disabled, their `otlp-ring`, `otlp-grpc-ring`, and
+`process-ring` counterparts select Ring instead, avoiding a second provider
+for applications already using Ring. Ring does not support post-quantum key
+exchange. Select one provider family consistently across features. A programmatic `ApplicationConfig::endpoint` overrides endpoint
 environment variables. Set `OTEL_EXPORTER_OTLP_METRICS_DEFAULT_HISTOGRAM_AGGREGATION`
 to `base2_exponential_bucket_histogram` for exponential histograms.
 

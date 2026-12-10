@@ -8,17 +8,17 @@
 
 mod application;
 mod delivery;
-#[cfg(feature = "otlp-grpc")]
+#[cfg(feature = "otlp-grpc-core")]
 mod grpc;
 pub mod metrics;
 mod naming;
 mod operation;
-#[cfg(feature = "otlp")]
+#[cfg(feature = "otlp-core")]
 mod otlp_env;
 mod outcome;
-#[cfg(feature = "otlp")]
+#[cfg(feature = "otlp-core")]
 mod payload;
-#[cfg(feature = "process")]
+#[cfg(feature = "process-core")]
 pub mod process;
 #[cfg(feature = "process-metrics")]
 pub mod process_metrics;
@@ -31,14 +31,14 @@ pub mod tracers;
 
 pub use application::*;
 pub use delivery::*;
-#[cfg(feature = "otlp-grpc")]
+#[cfg(feature = "otlp-grpc-core")]
 pub use grpc::{OtlpTransport, OtlpTransports};
 pub use naming::*;
 /// OpenTelemetry API types used by Gotel's public interface.
 pub use opentelemetry;
 pub use operation::*;
 pub use outcome::*;
-#[cfg(feature = "otlp")]
+#[cfg(feature = "otlp-core")]
 pub use payload::PayloadStats;
 /// The matching native SQL API, re-exported to keep analysis types aligned.
 #[cfg(feature = "sql")]
@@ -50,7 +50,7 @@ pub use trace_context::extract_trace_context;
 #[cfg(test)]
 mod tests;
 
-#[cfg(all(test, feature = "otlp-grpc"))]
+#[cfg(all(test, feature = "otlp-grpc-core"))]
 mod grpc_tests;
-#[cfg(all(test, feature = "otlp"))]
+#[cfg(all(test, feature = "otlp-core"))]
 mod otlp_tests;

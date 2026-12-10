@@ -5,7 +5,7 @@ use std::{env, fs, io, time::Duration};
 #[derive(Clone, Copy, Default)]
 pub(crate) struct EndpointDefaults<'a> {
     pub(crate) http: Option<&'a str>,
-    #[cfg(any(feature = "otlp-grpc", feature = "process"))]
+    #[cfg(any(feature = "otlp-grpc-core", feature = "process-core"))]
     pub(crate) grpc: Option<&'a str>,
     pub(crate) bypass_loopback_proxy: bool,
 }
@@ -13,7 +13,7 @@ pub(crate) struct EndpointDefaults<'a> {
 impl<'a> EndpointDefaults<'a> {
     pub(crate) fn for_protocol(self, protocol: Protocol) -> Option<&'a str> {
         match protocol {
-            #[cfg(feature = "otlp-grpc")]
+            #[cfg(feature = "otlp-grpc-core")]
             Protocol::Grpc => self.grpc,
             _ => self.http,
         }
@@ -28,7 +28,7 @@ impl<'a> EndpointDefaults<'a> {
             })
     }
 
-    #[cfg(feature = "process")]
+    #[cfg(feature = "process-core")]
     pub(crate) fn any(self) -> bool {
         self.http.is_some() || self.grpc.is_some()
     }
@@ -102,9 +102,9 @@ impl Signal {
         match self.value("PROTOCOL").as_deref() {
             None | Some("http/protobuf") => Ok(Protocol::HttpBinary),
             Some("http/json") => Ok(Protocol::HttpJson),
-            #[cfg(feature = "otlp-grpc")]
+            #[cfg(feature = "otlp-grpc-core")]
             Some("grpc") => Ok(Protocol::Grpc),
-            #[cfg(not(feature = "otlp-grpc"))]
+            #[cfg(not(feature = "otlp-grpc-core"))]
             Some("grpc") => Err(invalid("OTLP gRPC requires the otlp-grpc feature")),
             _ => Err(invalid("unsupported OTLP protocol")),
         }
@@ -123,24 +123,62 @@ impl Signal {
                     .map(Duration::from_millis)
             })
             .unwrap_or(Duration::from_secs(10));
-        let mut client = reqwest::blocking::Client::builder().timeout(timeout);
+        // Build the HTTP TLS configuration explicitly: reqwest's
+        // provider-free mode otherwise requires a process-global provider.
+        // An explicit provider avoids changing the host's global TLS state.
+        #[cfg(feature = "tls-aws-lc")]
+        let provider = std::sync::Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        #[cfg(not(feature = "tls-aws-lc"))]
+        #[allow(deprecated)] // Ring does not provide post-quantum key exchange.
+        let provider = std::sync::Arc::new(rustls::crypto::ring::default_provider());
+        let verifier = match tls.ca {
+            Some(ca) => {
+                let roots =
+                    rustls_pemfile::certs(&mut ca.as_slice()).collect::<Result<Vec<_>, _>>()?;
+                if roots.is_empty() {
+                    return Err(invalid("OTLP certificate file contains no certificates"));
+                }
+                #[cfg(any(all(unix, not(target_os = "android")), target_os = "windows"))]
+                {
+                    rustls_platform_verifier::Verifier::new_with_extra_roots(
+                        roots,
+                        provider.clone(),
+                    )?
+                }
+                #[cfg(not(any(all(unix, not(target_os = "android")), target_os = "windows")))]
+                {
+                    let _ = roots;
+                    return Err(invalid(
+                        "OTLP custom CA certificates are unsupported on this platform",
+                    ));
+                }
+            }
+            None => rustls_platform_verifier::Verifier::new(provider.clone())?,
+        };
+        let builder = rustls::ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()?
+            .dangerous()
+            .with_custom_certificate_verifier(std::sync::Arc::new(verifier));
+        let tls_config = match tls.identity {
+            Some((cert, key)) => {
+                let certs =
+                    rustls_pemfile::certs(&mut cert.as_slice()).collect::<Result<Vec<_>, _>>()?;
+                let key = rustls_pemfile::private_key(&mut key.as_slice())?
+                    .ok_or_else(|| invalid("OTLP client key file contains no private key"))?;
+                builder.with_client_auth_cert(certs, key)?
+            }
+            None => builder.with_no_client_auth(),
+        };
+        let mut client = reqwest::blocking::Client::builder()
+            .use_preconfigured_tls(tls_config)
+            .timeout(timeout);
         if bypass_proxy {
             client = client.no_proxy();
-        }
-        if let Some(ca) = tls.ca {
-            for certificate in reqwest::Certificate::from_pem_bundle(&ca)? {
-                client = client.add_root_certificate(certificate);
-            }
-        }
-        if let Some((mut cert, key)) = tls.identity {
-            cert.push(b'\n');
-            cert.extend_from_slice(&key);
-            client = client.identity(reqwest::Identity::from_pem(&cert)?);
         }
         Ok(client.build()?)
     }
 
-    #[cfg(feature = "otlp-grpc")]
+    #[cfg(feature = "otlp-grpc-core")]
     pub(crate) fn grpc_endpoint(self, endpoint: Option<&str>) -> Option<String> {
         let endpoint = endpoint
             .map(str::to_owned)
@@ -155,7 +193,7 @@ impl Signal {
         Some(format!("{scheme}://{endpoint}"))
     }
 
-    #[cfg(feature = "otlp-grpc")]
+    #[cfg(feature = "otlp-grpc-core")]
     pub(crate) fn grpc_tls(
         self,
         endpoint: Option<&str>,
@@ -210,7 +248,7 @@ fn invalid(message: &'static str) -> InitError {
     io::Error::new(io::ErrorKind::InvalidInput, message).into()
 }
 
-#[cfg(feature = "process")]
+#[cfg(feature = "process-core")]
 pub(crate) fn any_configured(config: &ApplicationConfig, has_default_endpoint: bool) -> bool {
     Signal::ALL
         .into_iter()

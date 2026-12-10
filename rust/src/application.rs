@@ -1,4 +1,4 @@
-#[cfg(feature = "otlp")]
+#[cfg(feature = "otlp-core")]
 use crate::{
     otlp_env::{self, EndpointDefaults, Signal},
     payload::{PayloadClient, PayloadCounters, Signal as PayloadSignal},
@@ -7,25 +7,25 @@ use crate::{
 use crate::{Namer, NamingError, Operation, Shutdown};
 #[cfg(feature = "sql")]
 use opentelemetry::metrics::MeterProvider;
-#[cfg(feature = "otlp")]
+#[cfg(feature = "otlp-core")]
 use opentelemetry::KeyValue;
 use opentelemetry::{
     trace::{SpanKind, TraceContextExt, Tracer, TracerProvider},
     Context,
 };
-#[cfg(feature = "otlp")]
+#[cfg(feature = "otlp-core")]
 use opentelemetry_otlp::Protocol;
 use opentelemetry_sdk::{
     logs::SdkLoggerProvider, metrics::SdkMeterProvider, trace::SdkTracerProvider,
 };
-#[cfg(feature = "otlp")]
+#[cfg(feature = "otlp-core")]
 use opentelemetry_sdk::{
     logs::{BatchLogProcessor, LogExporter},
     metrics::{exporter::PushMetricExporter, PeriodicReader},
     trace::{BatchSpanProcessor, Sampler, SpanExporter},
     Resource,
 };
-#[cfg(feature = "otlp")]
+#[cfg(feature = "otlp-core")]
 use std::sync::Arc;
 
 /// Owned SDK providers. Cloning provider handles is safe; shutdown is explicit.
@@ -35,7 +35,7 @@ pub struct Application {
     meter: SdkMeterProvider,
     logger: SdkLoggerProvider,
     names: Namer,
-    #[cfg(feature = "otlp")]
+    #[cfg(feature = "otlp-core")]
     payload: Option<Arc<PayloadCounters>>,
 }
 impl Application {
@@ -51,7 +51,7 @@ impl Application {
             meter,
             logger,
             names: Namer::new(name)?,
-            #[cfg(feature = "otlp")]
+            #[cfg(feature = "otlp-core")]
             payload: None,
         })
     }
@@ -153,7 +153,7 @@ impl Application {
 }
 
 /// Signals for which Gotel starts exporter workers.
-#[cfg(feature = "otlp")]
+#[cfg(feature = "otlp-core")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct OtlpSignals {
     /// Export completed spans.
@@ -164,7 +164,7 @@ pub struct OtlpSignals {
     pub logs: bool,
 }
 
-#[cfg(feature = "otlp")]
+#[cfg(feature = "otlp-core")]
 impl Default for OtlpSignals {
     fn default() -> Self {
         Self {
@@ -176,7 +176,7 @@ impl Default for OtlpSignals {
 }
 
 /// OTLP configuration. Exporters also honor the standard OTEL environment.
-#[cfg(feature = "otlp")]
+#[cfg(feature = "otlp-core")]
 pub struct ApplicationConfig {
     /// Source-owned service identity.
     pub service_name: String,
@@ -193,7 +193,7 @@ pub struct ApplicationConfig {
     /// Signals enabled by the host. All three are enabled by default.
     pub signals: OtlpSignals,
 }
-#[cfg(feature = "otlp")]
+#[cfg(feature = "otlp-core")]
 impl ApplicationConfig {
     /// Start from SDK environment defaults without altering process environment.
     pub fn new(service_name: impl Into<String>) -> Self {
@@ -210,10 +210,10 @@ impl ApplicationConfig {
 
 /// Configuration/build failure; underlying errors are returned to the caller,
 /// never recorded as telemetry exception messages.
-#[cfg(feature = "otlp")]
+#[cfg(feature = "otlp-core")]
 pub type InitError = Box<dyn std::error::Error + Send + Sync>;
 
-#[cfg(feature = "otlp")]
+#[cfg(feature = "otlp-core")]
 impl Application {
     /// Build owned OTLP trace, metric and log pipelines from the standard OTEL
     /// environment. No async runtime is required. HTTP/protobuf is the default.
@@ -244,7 +244,7 @@ impl Application {
             }
         });
         let protocols = [traces?, metrics?, logs?];
-        #[cfg(feature = "otlp-grpc")]
+        #[cfg(feature = "otlp-grpc-core")]
         if protocols.contains(&Some(Protocol::Grpc)) {
             return Self::otlp_mixed(config, delivery, protocols, defaults);
         }
@@ -343,14 +343,14 @@ impl Application {
     }
 }
 
-#[cfg(feature = "otlp")]
+#[cfg(feature = "otlp-core")]
 pub(crate) type OtlpExporters = (
     Option<opentelemetry_otlp::SpanExporter>,
     Option<opentelemetry_otlp::MetricExporter>,
     Option<opentelemetry_otlp::LogExporter>,
 );
 
-#[cfg(feature = "otlp")]
+#[cfg(feature = "otlp-core")]
 pub(crate) fn http_exporters(
     config: &ApplicationConfig,
     delivery: DeliveryConfig,
@@ -407,7 +407,7 @@ pub(crate) fn http_exporters(
     Ok((exporters, split.then_some(payload)))
 }
 
-#[cfg(feature = "otlp")]
+#[cfg(feature = "otlp-core")]
 fn signal_endpoint(base: &str, signal: &str) -> Result<String, InitError> {
     let mut endpoint = url::Url::parse(base)?;
     if !matches!(endpoint.scheme(), "http" | "https")
@@ -423,7 +423,7 @@ fn signal_endpoint(base: &str, signal: &str) -> Result<String, InitError> {
     Ok(endpoint.into())
 }
 
-#[cfg(feature = "otlp")]
+#[cfg(feature = "otlp-core")]
 pub(crate) fn telemetry_resource(service_name: String, resources: Vec<KeyValue>) -> Resource {
     Resource::builder()
         .with_service_name(service_name)

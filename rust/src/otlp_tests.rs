@@ -286,7 +286,7 @@ fn rejects_invalid_export_limits_before_creating_workers() {
     assert!(error.to_string().contains("trace batch limits"));
 }
 
-#[cfg(all(feature = "process", feature = "otlp-grpc"))]
+#[cfg(all(feature = "process-core", feature = "otlp-grpc-core"))]
 fn read_http_request(stream: &mut std::net::TcpStream) -> (String, Vec<u8>) {
     stream.set_nonblocking(false).unwrap();
     stream
@@ -314,7 +314,7 @@ fn read_http_request(stream: &mut std::net::TcpStream) -> (String, Vec<u8>) {
     (header, body)
 }
 
-#[cfg(feature = "process")]
+#[cfg(feature = "process-core")]
 #[test]
 #[ignore = "invoked in a subprocess with a controlled OTLP environment"]
 fn env_export_worker() {
@@ -355,7 +355,7 @@ fn env_export_worker() {
     assert!(runtime.shutdown(Duration::from_secs(10)));
 }
 
-#[cfg(feature = "process")]
+#[cfg(feature = "process-core")]
 fn env_export_child() -> std::process::Command {
     let mut child = std::process::Command::new(std::env::current_exe().unwrap());
     for (key, _) in std::env::vars_os() {
@@ -379,7 +379,7 @@ fn env_export_child() -> std::process::Command {
     child
 }
 
-#[cfg(feature = "process")]
+#[cfg(feature = "process-core")]
 #[test]
 fn disabled_process_export_skips_invalid_collector_config() {
     let all_none = [
@@ -404,7 +404,7 @@ fn disabled_process_export_skips_invalid_collector_config() {
     }
 }
 
-#[cfg(all(feature = "process", feature = "otlp-grpc"))]
+#[cfg(all(feature = "process-core", feature = "otlp-grpc-core"))]
 #[derive(Clone, Copy)]
 enum EndpointSelection {
     TransportDefaults,
@@ -412,20 +412,20 @@ enum EndpointSelection {
     SharedHttp,
 }
 
-#[cfg(all(feature = "process", feature = "otlp-grpc"))]
+#[cfg(all(feature = "process-core", feature = "otlp-grpc-core"))]
 #[tokio::test]
 async fn env_selects_independent_http_json_and_grpc_pipelines() {
     verify_mixed_endpoints(EndpointSelection::TransportDefaults).await;
 }
 
-#[cfg(all(feature = "process", feature = "otlp-grpc"))]
+#[cfg(all(feature = "process-core", feature = "otlp-grpc-core"))]
 #[tokio::test]
 async fn env_endpoints_override_protocol_defaults_and_signal_overrides_shared() {
     verify_mixed_endpoints(EndpointSelection::SharedGrpc).await;
     verify_mixed_endpoints(EndpointSelection::SharedHttp).await;
 }
 
-#[cfg(all(feature = "process", feature = "otlp-grpc"))]
+#[cfg(all(feature = "process-core", feature = "otlp-grpc-core"))]
 async fn verify_mixed_endpoints(selection: EndpointSelection) {
     use opentelemetry_proto::tonic::collector::metrics::v1::{
         metrics_service_server::{MetricsService, MetricsServiceServer},
@@ -579,5 +579,122 @@ async fn verify_mixed_endpoints(selection: EndpointSelection) {
             .iter()
             .any(|(path, _)| path == "http://otel.example.invalid/remote-logs"));
     }
+    collector.abort();
+}
+#[cfg(all(feature = "process-core", feature = "otlp-grpc-core"))]
+#[tokio::test]
+#[allow(deprecated)] // Match the production Ring provider.
+async fn otlp_tls_exports_http_and_grpc_with_custom_ca() {
+    use opentelemetry_proto::tonic::collector::metrics::v1::{
+        metrics_service_server::{MetricsService, MetricsServiceServer},
+        ExportMetricsServiceRequest, ExportMetricsServiceResponse,
+    };
+    use tonic::{Request, Response, Status};
+
+    struct Collector(tokio::sync::mpsc::UnboundedSender<()>);
+    #[tonic::async_trait]
+    impl MetricsService for Collector {
+        async fn export(
+            &self,
+            _: Request<ExportMetricsServiceRequest>,
+        ) -> Result<Response<ExportMetricsServiceResponse>, Status> {
+            self.0.send(()).unwrap();
+            Ok(Response::new(ExportMetricsServiceResponse::default()))
+        }
+    }
+    let rcgen::CertifiedKey { cert, signing_key } =
+        rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+    let pem = cert.pem();
+    let key = signing_key.serialize_pem();
+    let dir = tempfile::tempdir().unwrap();
+    let ca = dir.path().join("ca.pem");
+    std::fs::write(&ca, &pem).unwrap();
+    let grpc = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let grpc_address = grpc.local_addr().unwrap();
+    let incoming = futures::stream::unfold(grpc, |listener| async {
+        Some((listener.accept().await.map(|(stream, _)| stream), listener))
+    });
+    let (sender, mut received) = tokio::sync::mpsc::unbounded_channel();
+    let collector = tokio::spawn(
+        tonic::transport::Server::builder()
+            .tls_config(
+                tonic::transport::ServerTlsConfig::new()
+                    .identity(tonic::transport::Identity::from_pem(&pem, &key)),
+            )
+            .unwrap()
+            .add_service(MetricsServiceServer::new(Collector(sender)))
+            .serve_with_incoming(incoming),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let http_address = listener.local_addr().unwrap();
+    let cert_der = cert.der().clone();
+    let key_der = rustls::pki_types::PrivatePkcs8KeyDer::from(signing_key.serialize_der());
+    #[cfg(feature = "tls-aws-lc")]
+    let provider = rustls::crypto::aws_lc_rs::default_provider();
+    #[cfg(not(feature = "tls-aws-lc"))]
+    let provider = rustls::crypto::ring::default_provider();
+    let server = rustls::ServerConfig::builder_with_provider(std::sync::Arc::new(provider))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(vec![cert_der], key_der.into())
+        .unwrap();
+    let http = tokio::task::spawn_blocking(move || {
+        let (stream, _) = listener.accept().unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        let mut tls = rustls::StreamOwned::new(
+            rustls::ServerConnection::new(std::sync::Arc::new(server)).unwrap(),
+            stream,
+        );
+        let mut header = Vec::new();
+        while !header.ends_with(b"\r\n\r\n") {
+            let mut byte = [0];
+            tls.read_exact(&mut byte).unwrap();
+            header.push(byte[0]);
+        }
+        let header = String::from_utf8(header).unwrap();
+        let length = header
+            .lines()
+            .find_map(|line| {
+                let (name, value) = line.split_once(':')?;
+                name.eq_ignore_ascii_case("content-length")
+                    .then(|| value.trim().parse::<usize>().unwrap())
+            })
+            .unwrap();
+        let mut body = vec![0; length];
+        tls.read_exact(&mut body).unwrap();
+        tls.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            .unwrap();
+        header
+    });
+    let worker = tokio::task::spawn_blocking(move || {
+        env_export_child()
+            .env("OTEL_EXPORTER_OTLP_CERTIFICATE", ca)
+            .env("OTEL_EXPORTER_OTLP_PROTOCOL", "grpc")
+            .env(
+                "OTEL_EXPORTER_OTLP_ENDPOINT",
+                format!("https://localhost:{}", grpc_address.port()),
+            )
+            .env("OTEL_EXPORTER_OTLP_TRACES_PROTOCOL", "http/protobuf")
+            .env(
+                "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT",
+                format!("https://localhost:{}/v1/traces", http_address.port()),
+            )
+            .env("OTEL_LOGS_EXPORTER", "none")
+            .env("NO_PROXY", "localhost")
+            .output()
+            .unwrap()
+    });
+    let output = worker.await.unwrap();
+    assert!(
+        output.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(http.await.unwrap().starts_with("POST /v1/traces "));
+    assert!(received.try_recv().is_ok(), "no gRPC export received");
     collector.abort();
 }

@@ -38,7 +38,7 @@ impl Shutdown {
 }
 
 /// Explicit trace and log batch limits applied to the SDK's nonblocking queues.
-#[cfg(feature = "otlp")]
+#[cfg(feature = "otlp-core")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BatchDelivery {
     /// Maximum queued records before new records are dropped.
@@ -50,7 +50,7 @@ pub struct BatchDelivery {
 }
 
 /// Overrides for the SDK's background trace, log and metric workers.
-#[cfg(feature = "otlp")]
+#[cfg(feature = "otlp-core")]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct DeliveryConfig {
     /// Overrides for finished spans.
@@ -67,7 +67,7 @@ pub struct DeliveryConfig {
     pub max_request_bytes: Option<usize>,
 }
 
-#[cfg(feature = "otlp")]
+#[cfg(feature = "otlp-core")]
 impl DeliveryConfig {
     /// Apply an application timeout when no configured OTEL timeout is present.
     /// An explicit timeout already in this delivery configuration is preserved.

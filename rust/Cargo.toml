@@ -11,12 +11,20 @@ readme = "README.md"
 [features]
 default = ["otlp", "sql"]
 sql = ["dep:sequel", "dep:serde_json"]
-otlp = ["dep:async-trait", "dep:opentelemetry-http", "dep:opentelemetry-otlp", "dep:opentelemetry-proto", "dep:prost", "dep:reqwest"]
-otlp-grpc = ["otlp", "dep:tokio", "opentelemetry-otlp/grpc-tonic", "opentelemetry-otlp/tls-aws-lc", "opentelemetry-otlp/tls-roots", "opentelemetry-otlp/tls-webpki-roots", "opentelemetry-otlp/gzip-tonic", "opentelemetry-otlp/zstd-tonic", "dep:tonic"]
-process = ["otlp"]
+tls-aws-lc = ["reqwest?/rustls", "rustls?/aws_lc_rs", "tonic?/tls-aws-lc"]
+tls-ring = ["rustls?/ring", "tonic?/tls-ring"]
+otlp-core = ["dep:async-trait", "dep:opentelemetry-http", "dep:opentelemetry-otlp", "dep:opentelemetry-proto", "dep:prost", "dep:reqwest", "dep:rustls", "dep:rustls-pemfile", "dep:rustls-platform-verifier"]
+otlp = ["otlp-core", "tls-aws-lc"]
+otlp-ring = ["otlp-core", "tls-ring"]
+otlp-grpc-core = ["otlp-core", "dep:tokio", "opentelemetry-otlp/grpc-tonic", "opentelemetry-otlp/tls-provider-agnostic", "opentelemetry-otlp/tls-roots", "opentelemetry-otlp/tls-webpki-roots", "opentelemetry-otlp/gzip-tonic", "opentelemetry-otlp/zstd-tonic", "dep:tonic"]
+otlp-grpc = ["otlp-grpc-core", "tls-aws-lc"]
+otlp-grpc-ring = ["otlp-grpc-core", "tls-ring"]
+process-core = ["otlp-core"]
+process = ["process-core", "tls-aws-lc"]
+process-ring = ["process-core", "tls-ring"]
 process-metrics = ["dep:libc", "dep:windows-sys"]
 http-headers = ["dep:http"]
-http-reqwest = ["dep:reqwest", "http-headers"]
+http-reqwest = ["dep:reqwest", "reqwest/rustls", "http-headers"]
 http-ureq = ["dep:ureq", "http-headers"]
 tracing = ["dep:tracing", "dep:tracing-opentelemetry", "dep:tracing-subscriber", "dep:opentelemetry-appender-tracing"]
 http-axum = ["dep:axum", "dep:http-body", "dep:pin-project-lite"]
@@ -35,10 +43,13 @@ prost = { version = "0.14", optional = true }
 sequel = { git = "https://github.com/zfogg/sequel", rev = "b1928bab2fc364ca5999bdb90ae2df25618c1621", version = "0.2.5", optional = true }
 opentelemetry = { version = "0.33.1", features = ["trace", "metrics", "logs"] }
 opentelemetry_sdk = { version = "0.33.1", features = ["trace", "metrics", "logs"] }
-opentelemetry-otlp = { version = "0.33.1", default-features = false, features = ["trace", "metrics", "logs", "http-proto", "http-json", "gzip-http", "zstd-http", "reqwest-blocking-client", "reqwest-rustls"], optional = true }
+opentelemetry-otlp = { version = "0.33.1", default-features = false, features = ["trace", "metrics", "logs", "http-proto", "http-json", "gzip-http", "zstd-http", "reqwest-blocking-client"], optional = true }
 serde_json = { version = "1", optional = true }
 url = "2"
-reqwest = { version = "0.13.1", default-features = false, features = ["blocking", "rustls"], optional = true }
+rustls-pemfile = { version = "2", optional = true }
+rustls-platform-verifier = { version = "0.7", optional = true }
+rustls = { version = "0.23", default-features = false, features = ["std", "tls12"], optional = true }
+reqwest = { version = "0.13.1", default-features = false, features = ["blocking", "rustls-no-provider"], optional = true }
 axum = { version = "0.8.9", default-features = false, features = ["matched-path"], optional = true }
 ureq = { version = "3.6.0", default-features = false, optional = true }
 tracing = { version = "0.1", default-features = false, features = ["std"], optional = true }
@@ -58,7 +69,7 @@ redis = { version = "1.8.0", default-features = false, features = ["aio", "tokio
 futures-core = { version = "0.3", optional = true }
 tokio = { version = "1", features = ["rt-multi-thread", "net", "time"], optional = true }
 
-tonic = { version = "0.14.1", default-features = false, features = ["transport", "tls-aws-lc", "tls-webpki-roots"], optional = true }
+tonic = { version = "0.14.1", default-features = false, features = ["transport", "tls-webpki-roots"], optional = true }
 
 [target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
 libc = { version = "0.2", optional = true }
@@ -67,6 +78,8 @@ libc = { version = "0.2", optional = true }
 windows-sys = { version = "0.61", optional = true, features = ["Win32_Foundation", "Win32_System_ProcessStatus", "Win32_System_Threading"] }
 
 [dev-dependencies]
+rcgen = "0.14"
+tempfile = "3"
 serde_json = "1"
 opentelemetry_sdk = { version = "0.33.1", features = ["testing"] }
 futures = "0.3"
