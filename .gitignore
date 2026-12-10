@@ -13,3 +13,6 @@ python/src/*.egg-info/
 
 /build/
 /rust/target/
+/.deps-cache/
+/build*/
+/build_system/
