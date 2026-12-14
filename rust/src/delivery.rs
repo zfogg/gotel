@@ -212,6 +212,55 @@ mod tests {
     }
 
     #[derive(Debug)]
+    struct PanicShutdown;
+
+    impl SpanProcessor for PanicShutdown {
+        fn on_start(&self, _: &mut opentelemetry_sdk::trace::Span, _: &opentelemetry::Context) {}
+        fn on_end(&self, _: SpanData) {}
+        fn force_flush(&self) -> OTelSdkResult {
+            Ok(())
+        }
+        fn shutdown_with_timeout(&self, _: Duration) -> OTelSdkResult {
+            panic!("test shutdown panic")
+        }
+    }
+
+    #[derive(Debug)]
+    struct ReportShutdown(mpsc::Sender<()>);
+
+    impl LogProcessor for ReportShutdown {
+        fn emit(&self, _: &mut SdkLogRecord, _: &opentelemetry::InstrumentationScope) {}
+        fn force_flush(&self) -> OTelSdkResult {
+            Ok(())
+        }
+        fn shutdown_with_timeout(&self, _: Duration) -> OTelSdkResult {
+            let _ = self.0.send(());
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn shutdown_reports_panicking_provider_and_drains_others() {
+        let (logs, logs_rx) = mpsc::channel();
+        let tracer = SdkTracerProvider::builder()
+            .with_span_processor(PanicShutdown)
+            .build();
+        let logger = SdkLoggerProvider::builder()
+            .with_log_processor(ReportShutdown(logs))
+            .build();
+        let app = Application::with_providers(
+            "shutdown-panic",
+            tracer,
+            SdkMeterProvider::default(),
+            logger,
+        )
+        .unwrap();
+        let pending = app.begin_shutdown().unwrap();
+        assert!(pending.wait(Duration::from_secs(2)).is_err());
+        logs_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+    }
+
+    #[derive(Debug)]
     struct PausedShutdown {
         started: mpsc::Sender<()>,
         resume: Mutex<Receiver<()>>,

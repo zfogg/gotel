@@ -156,9 +156,14 @@ impl Application {
     /// the other signals' final export. Stop application work before calling.
     pub fn shutdown(&self) -> opentelemetry_sdk::error::OTelSdkResult {
         std::thread::scope(|scope| {
+            let traces = scope.spawn(|| self.tracer.shutdown());
             let metrics = scope.spawn(|| self.meter.shutdown());
             let logs = scope.spawn(|| self.logger.shutdown());
-            let traces = self.tracer.shutdown();
+            let traces = traces.join().unwrap_or_else(|_| {
+                Err(opentelemetry_sdk::error::OTelSdkError::InternalFailure(
+                    "traces shutdown panicked".into(),
+                ))
+            });
             let metrics = metrics.join().unwrap_or_else(|_| {
                 Err(opentelemetry_sdk::error::OTelSdkError::InternalFailure(
                     "metrics shutdown panicked".into(),
