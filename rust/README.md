@@ -124,6 +124,10 @@ the process stays up; retain the handle to wait again. A successful or failed
 completion consumes its result. Abrupt process termination can lose in-memory
 telemetry.
 
+Use `Shutdown::try_wait` to poll without blocking, or `Shutdown::wait` to wait
+for a bounded duration. A completed result is consumed; a timeout leaves the
+same handle available for another wait.
+
 For a non-final drain, `Application::begin_flush` starts a coordinator without
 stopping the providers. A timed-out wait may be retried on the same handle.
 Only records submitted before the flush starts are candidates for that flush;
