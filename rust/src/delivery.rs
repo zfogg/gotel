@@ -32,6 +32,16 @@ fn wait_for(done: &Receiver<OTelSdkResult>, timeout: Duration) -> OTelSdkResult 
     }
 }
 
+fn poll_for(done: &Receiver<OTelSdkResult>) -> Option<OTelSdkResult> {
+    match done.try_recv() {
+        Ok(result) => Some(result),
+        Err(TryRecvError::Empty) => None,
+        Err(TryRecvError::Disconnected) => Some(Err(OTelSdkError::InternalFailure(
+            "telemetry worker stopped without a result".into(),
+        ))),
+    }
+}
+
 impl Flush {
     pub(crate) fn start(app: Application) -> std::io::Result<Self> {
         let (report, done) = mpsc::sync_channel(1);
@@ -49,16 +59,20 @@ impl Flush {
         wait_for(&self.done, timeout)
     }
 
+    /// Wait until the flush completes. Use this on a shutdown worker when
+    /// provider shutdown must not race an in-progress flush.
+    pub fn wait_until_finished(&self) -> OTelSdkResult {
+        self.done.recv().unwrap_or_else(|_| {
+            Err(OTelSdkError::InternalFailure(
+                "telemetry worker stopped without a result".into(),
+            ))
+        })
+    }
+
     /// Return a completed result without waiting, or `None` while flushing.
     /// A completed result is consumed.
     pub fn try_wait(&self) -> Option<OTelSdkResult> {
-        match self.done.try_recv() {
-            Ok(result) => Some(result),
-            Err(TryRecvError::Empty) => None,
-            Err(TryRecvError::Disconnected) => Some(Err(OTelSdkError::InternalFailure(
-                "telemetry worker stopped without a result".into(),
-            ))),
-        }
+        poll_for(&self.done)
     }
 }
 
@@ -82,13 +96,7 @@ impl Shutdown {
     /// Return a completed result without waiting, or `None` while draining.
     /// A completed result is consumed.
     pub fn try_wait(&self) -> Option<OTelSdkResult> {
-        match self.done.try_recv() {
-            Ok(result) => Some(result),
-            Err(TryRecvError::Empty) => None,
-            Err(TryRecvError::Disconnected) => Some(Err(OTelSdkError::InternalFailure(
-                "telemetry worker stopped without a result".into(),
-            ))),
-        }
+        poll_for(&self.done)
     }
 }
 
@@ -190,6 +198,21 @@ mod tests {
         assert!(matches!(
             shutdown.try_wait(),
             Some(Err(OTelSdkError::InternalFailure(_)))
+        ));
+    }
+
+    #[test]
+    fn flush_wait_until_finished_reports_completion_and_disconnection() {
+        let (send, done) = mpsc::sync_channel(1);
+        let flush = Flush { done };
+        send.send(Ok(())).unwrap();
+        assert!(flush.wait_until_finished().is_ok());
+
+        let (send, done) = mpsc::sync_channel(1);
+        drop(send);
+        assert!(matches!(
+            (Flush { done }).wait_until_finished(),
+            Err(OTelSdkError::InternalFailure(_))
         ));
     }
 
