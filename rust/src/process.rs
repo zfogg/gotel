@@ -4,19 +4,22 @@
 //! may continue to own and pass around an `Application` directly.
 use std::{
     io,
-    sync::{Mutex, OnceLock, mpsc},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc, Arc, Mutex, OnceLock,
+    },
     time::{Duration, SystemTime},
 };
 
 use opentelemetry::{
-    Context, KeyValue,
     logs::{LoggerProvider, Severity},
     metrics::{Meter, MeterProvider},
     trace::{Link, SpanKind, Status, TraceContextExt, Tracer, TracerProvider},
+    Context, KeyValue,
 };
 
 use crate::{
-    Application, ApplicationConfig, DeliveryConfig, InitError, otlp_env::EndpointDefaults,
+    otlp_env::EndpointDefaults, Application, ApplicationConfig, DeliveryConfig, InitError,
 };
 
 mod instrumentation;
@@ -28,6 +31,7 @@ static STARTUP: Mutex<()> = Mutex::new(());
 struct WindowExporter {
     sender: mpsc::SyncSender<()>,
     worker: std::thread::JoinHandle<()>,
+    urgent: Arc<AtomicBool>,
 }
 
 static WINDOW_EXPORT: Mutex<Option<WindowExporter>> = Mutex::new(None);
@@ -118,18 +122,29 @@ impl Runtime {
             .map_err(|_| io::Error::other("metric window worker lock poisoned"))?;
         let app = Application::otlp_selected(config, delivery, !defaults.any(), defaults)?;
         let meter = app.meter_provider().clone();
+        let background = app.clone();
+        let urgent = Arc::new(AtomicBool::new(false));
+        let worker_urgent = Arc::clone(&urgent);
         let (sender, receiver) = mpsc::sync_channel(1);
         let worker = std::thread::Builder::new()
             .name("otel-windows".into())
             .spawn(move || {
                 while receiver.recv().is_ok() {
-                    let _ = meter.force_flush();
+                    if worker_urgent.swap(false, Ordering::AcqRel) {
+                        let _ = background.force_flush();
+                    } else {
+                        let _ = meter.force_flush();
+                    }
                 }
             })?;
         APPLICATION
             .set(app)
             .map_err(|_| io::Error::other("process telemetry was already started"))?;
-        *mailbox = Some(WindowExporter { sender, worker });
+        *mailbox = Some(WindowExporter {
+            sender,
+            worker,
+            urgent,
+        });
         Ok(Some(Self { active: true }))
     }
 
@@ -150,7 +165,7 @@ impl Drop for Runtime {
 
 fn drain_windows(worker: Option<WindowExporter>) -> bool {
     match worker {
-        Some(WindowExporter { sender, worker }) => {
+        Some(WindowExporter { sender, worker, .. }) => {
             drop(sender);
             worker.join().is_ok()
         }
@@ -201,7 +216,11 @@ mod tests {
             }
             done.send(count).unwrap();
         });
-        assert!(drain_windows(Some(WindowExporter { sender, worker })));
+        assert!(drain_windows(Some(WindowExporter {
+            sender,
+            worker,
+            urgent: Arc::new(AtomicBool::new(false))
+        })));
         assert_eq!(finished.try_recv().unwrap(), 1);
     }
 
@@ -209,7 +228,11 @@ mod tests {
     fn shutdown_reports_a_panicked_window_worker() {
         let (sender, _receiver) = mpsc::sync_channel(1);
         let worker = std::thread::spawn(|| panic!("fixture worker failure"));
-        assert!(!drain_windows(Some(WindowExporter { sender, worker })));
+        assert!(!drain_windows(Some(WindowExporter {
+            sender,
+            worker,
+            urgent: Arc::new(AtomicBool::new(false))
+        })));
     }
 
     #[test]
@@ -226,12 +249,27 @@ mod tests {
         });
         worker_started.recv_timeout(Duration::from_secs(1)).unwrap();
         assert!(!drain_with_timeout(
-            Some(WindowExporter { sender, worker }),
+            Some(WindowExporter {
+                sender,
+                worker,
+                urgent: Arc::new(AtomicBool::new(false))
+            }),
             Duration::ZERO,
             move || shutdown_done.send(()).is_ok(),
         ));
         resume.send(()).unwrap();
         completed.recv_timeout(Duration::from_secs(1)).unwrap();
+    }
+
+    #[test]
+    fn panic_request_upgrades_a_queued_window_without_blocking() {
+        let (sender, receiver) = mpsc::sync_channel(1);
+        let urgent = Arc::new(AtomicBool::new(false));
+        sender.try_send(()).unwrap();
+        mark_urgent(&sender, &urgent);
+        assert!(urgent.swap(false, Ordering::AcqRel));
+        assert!(receiver.try_recv().is_ok());
+        assert!(receiver.try_recv().is_err());
     }
 }
 
@@ -298,6 +336,21 @@ pub fn export_completed_windows() {
             let _ = worker.sender.try_send(());
         }
     }
+}
+
+// A panic must never wait for the exporter or a contended registry lock. The
+// atomic flag upgrades an already queued metric flush to a full drain.
+fn request_panic_flush() {
+    if let Ok(mailbox) = WINDOW_EXPORT.try_lock() {
+        if let Some(worker) = mailbox.as_ref() {
+            mark_urgent(&worker.sender, &worker.urgent);
+        }
+    }
+}
+
+fn mark_urgent(sender: &mpsc::SyncSender<()>, urgent: &AtomicBool) {
+    urgent.store(true, Ordering::Release);
+    let _ = sender.try_send(());
 }
 
 /// A source-named operation with explicit parentage. Dropping an unfinished
