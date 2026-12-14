@@ -103,6 +103,28 @@ mod sampling_tests {
             SamplingDecision::RecordAndSample
         );
     }
+
+    #[test]
+    fn critical_span_keeps_unsampled_remote_trace_state() {
+        let sampler = CriticalSampler {
+            names: vec!["tradingkernel.".into()],
+            delegate: Box::new(Sampler::AlwaysOff),
+        };
+        let parent = crate::extract_trace_context(
+            Some("00-112233445566778899aabbccddeeff01-1122334455667788-00"),
+            Some("vendor=opaque"),
+        );
+        let result = sampler.should_sample(
+            Some(&parent),
+            1u128.into(),
+            "tradingkernel.native",
+            &SpanKind::Internal,
+            &[],
+            &[],
+        );
+        assert_eq!(result.decision, SamplingDecision::RecordAndSample);
+        assert_eq!(result.trace_state.header(), "vendor=opaque");
+    }
 }
 
 /// Owned SDK providers. Cloning provider handles is safe; shutdown is explicit.
