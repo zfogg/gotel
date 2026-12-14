@@ -4,19 +4,19 @@
 //! may continue to own and pass around an `Application` directly.
 use std::{
     io,
-    sync::{mpsc, Mutex, OnceLock},
+    sync::{Mutex, OnceLock, mpsc},
     time::{Duration, SystemTime},
 };
 
 use opentelemetry::{
+    Context, KeyValue,
     logs::{LoggerProvider, Severity},
     metrics::{Meter, MeterProvider},
     trace::{Link, SpanKind, Status, TraceContextExt, Tracer, TracerProvider},
-    Context, KeyValue,
 };
 
 use crate::{
-    otlp_env::EndpointDefaults, Application, ApplicationConfig, DeliveryConfig, InitError,
+    Application, ApplicationConfig, DeliveryConfig, InitError, otlp_env::EndpointDefaults,
 };
 
 mod instrumentation;
@@ -25,7 +25,12 @@ pub use instrumentation::{Instrumentation, Operation};
 
 static APPLICATION: OnceLock<Application> = OnceLock::new();
 static STARTUP: Mutex<()> = Mutex::new(());
-static WINDOW_EXPORT: Mutex<Option<mpsc::SyncSender<()>>> = Mutex::new(None);
+struct WindowExporter {
+    sender: mpsc::SyncSender<()>,
+    worker: std::thread::JoinHandle<()>,
+}
+
+static WINDOW_EXPORT: Mutex<Option<WindowExporter>> = Mutex::new(None);
 
 /// Own the registered providers for the life of a synchronous process entry point.
 pub struct Runtime {
@@ -108,23 +113,23 @@ impl Runtime {
         if APPLICATION.get().is_some() {
             return Err(io::Error::other("process telemetry was already started").into());
         }
+        let mut mailbox = WINDOW_EXPORT
+            .lock()
+            .map_err(|_| io::Error::other("metric window worker lock poisoned"))?;
         let app = Application::otlp_selected(config, delivery, !defaults.any(), defaults)?;
-        APPLICATION
-            .set(app)
-            .map_err(|_| io::Error::other("process telemetry was already started"))?;
+        let meter = app.meter_provider().clone();
         let (sender, receiver) = mpsc::sync_channel(1);
         let worker = std::thread::Builder::new()
             .name("otel-windows".into())
             .spawn(move || {
                 while receiver.recv().is_ok() {
-                    if let Some(app) = application() {
-                        let _ = app.meter_provider().force_flush();
-                    }
+                    let _ = meter.force_flush();
                 }
-            });
-        if let Ok(mut mailbox) = WINDOW_EXPORT.lock() {
-            *mailbox = worker.ok().map(|_| sender);
-        }
+            })?;
+        APPLICATION
+            .set(app)
+            .map_err(|_| io::Error::other("process telemetry was already started"))?;
+        *mailbox = Some(WindowExporter { sender, worker });
         Ok(Some(Self { active: true }))
     }
 
@@ -143,20 +148,91 @@ impl Drop for Runtime {
     }
 }
 
+fn drain_windows(worker: Option<WindowExporter>) -> bool {
+    match worker {
+        Some(WindowExporter { sender, worker }) => {
+            drop(sender);
+            worker.join().is_ok()
+        }
+        None => true,
+    }
+}
+
 fn shutdown_providers(timeout: Duration) -> bool {
     let Some(app) = application() else {
         return true;
     };
-    if let Ok(mut mailbox) = WINDOW_EXPORT.lock() {
-        mailbox.take();
-    }
-    let (sender, receiver) = mpsc::channel();
+    let worker = WINDOW_EXPORT
+        .lock()
+        .ok()
+        .and_then(|mut mailbox| mailbox.take());
+    drain_with_timeout(worker, timeout, move || app.shutdown().is_ok())
+}
+
+fn drain_with_timeout(
+    worker: Option<WindowExporter>,
+    timeout: Duration,
+    shutdown: impl FnOnce() -> bool + Send + 'static,
+) -> bool {
+    let (sender_result, receiver) = mpsc::channel();
     let shutdown = std::thread::Builder::new()
         .name("otel-shutdown".into())
         .spawn(move || {
-            let _ = sender.send(app.shutdown());
+            let worker_ok = drain_windows(worker);
+            let providers_ok = shutdown();
+            let _ = sender_result.send(worker_ok && providers_ok);
         });
-    shutdown.is_ok() && matches!(receiver.recv_timeout(timeout), Ok(Ok(())))
+    shutdown.is_ok() && matches!(receiver.recv_timeout(timeout), Ok(true))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shutdown_drains_pending_window_before_worker_exits() {
+        let (sender, receiver) = mpsc::sync_channel(1);
+        let (done, finished) = mpsc::channel();
+        sender.try_send(()).unwrap();
+        let worker = std::thread::spawn(move || {
+            let mut count = 0;
+            while receiver.recv().is_ok() {
+                count += 1;
+            }
+            done.send(count).unwrap();
+        });
+        assert!(drain_windows(Some(WindowExporter { sender, worker })));
+        assert_eq!(finished.try_recv().unwrap(), 1);
+    }
+
+    #[test]
+    fn shutdown_reports_a_panicked_window_worker() {
+        let (sender, _receiver) = mpsc::sync_channel(1);
+        let worker = std::thread::spawn(|| panic!("fixture worker failure"));
+        assert!(!drain_windows(Some(WindowExporter { sender, worker })));
+    }
+
+    #[test]
+    fn timeout_does_not_cancel_the_worker_or_provider_drain() {
+        let (sender, receiver) = mpsc::sync_channel(1);
+        let (started, worker_started) = mpsc::channel();
+        let (resume, worker_resume) = mpsc::channel();
+        let (shutdown_done, completed) = mpsc::channel();
+        sender.try_send(()).unwrap();
+        let worker = std::thread::spawn(move || {
+            receiver.recv().unwrap();
+            started.send(()).unwrap();
+            worker_resume.recv().unwrap();
+        });
+        worker_started.recv_timeout(Duration::from_secs(1)).unwrap();
+        assert!(!drain_with_timeout(
+            Some(WindowExporter { sender, worker }),
+            Duration::ZERO,
+            move || shutdown_done.send(()).is_ok(),
+        ));
+        resume.send(()).unwrap();
+        completed.recv_timeout(Duration::from_secs(1)).unwrap();
+    }
 }
 
 /// Access the providers registered by the process runtime.
@@ -218,8 +294,8 @@ pub fn meter(scope: &'static str) -> Option<Meter> {
 /// A pending notification coalesces requests while the collector is busy.
 pub fn export_completed_windows() {
     if let Ok(mailbox) = WINDOW_EXPORT.try_lock() {
-        if let Some(sender) = mailbox.as_ref() {
-            let _ = sender.try_send(());
+        if let Some(worker) = mailbox.as_ref() {
+            let _ = worker.sender.try_send(());
         }
     }
 }
