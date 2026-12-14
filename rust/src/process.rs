@@ -122,7 +122,6 @@ impl Runtime {
             .map_err(|_| io::Error::other("metric window worker lock poisoned"))?;
         let app = Application::otlp_selected(config, delivery, !defaults.any(), defaults)?;
         let meter = app.meter_provider().clone();
-        let background = app.clone();
         let urgent = Arc::new(AtomicBool::new(false));
         let worker_urgent = Arc::clone(&urgent);
         let (sender, receiver) = mpsc::sync_channel(1);
@@ -131,7 +130,9 @@ impl Runtime {
             .spawn(move || {
                 while receiver.recv().is_ok() {
                     if worker_urgent.swap(false, Ordering::AcqRel) {
-                        let _ = background.force_flush();
+                        if let Some(app) = APPLICATION.get() {
+                            let _ = app.force_flush();
+                        }
                     } else {
                         let _ = meter.force_flush();
                     }
