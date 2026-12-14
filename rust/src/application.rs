@@ -73,6 +73,36 @@ mod sampling_tests {
     use opentelemetry_sdk::trace::{SamplingDecision, ShouldSample};
 
     #[test]
+    fn configured_sampler_applies_with_critical_names() {
+        use opentelemetry_sdk::trace::InMemorySpanExporter;
+        let exporter = InMemorySpanExporter::default();
+        let application = Application::with_otlp_exporters(
+            Namer::new("fixture").unwrap(),
+            Resource::builder_empty().build(),
+            DeliveryConfig::default(),
+            None,
+            vec!["critical".into()],
+            Some(Sampler::AlwaysOff),
+            (
+                Some(exporter.clone()),
+                None::<opentelemetry_otlp::MetricExporter>,
+                None::<opentelemetry_otlp::LogExporter>,
+            ),
+        );
+        for name in ["normal", "critical"] {
+            application
+                .operation(&Context::new(), name, SpanKind::Internal)
+                .unwrap()
+                .finish(crate::Outcome::Success, None);
+        }
+        application.force_flush().unwrap();
+        let spans = exporter.get_finished_spans().unwrap();
+        assert_eq!(spans.len(), 1);
+        assert!(spans[0].name.contains("critical"));
+        application.shutdown().unwrap();
+    }
+
+    #[test]
     fn critical_names_override_delegate_and_other_names_keep_it() {
         let sampler = CriticalSampler {
             names: vec!["tradingkernel.".into()],
