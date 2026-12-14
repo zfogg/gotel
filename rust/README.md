@@ -116,7 +116,14 @@ Stop telemetry producers before shutdown. `Application::begin_shutdown` starts
 a coordinator off the calling thread. Wait on its handle with your shutdown
 budget if accepted telemetry needs to reach the collector. Traces, logs, and
 metrics drain concurrently. Timing out leaves the drain running for as long as
-the process stays up. Abrupt process termination can lose in-memory telemetry.
+the process stays up; retain the handle to wait again. A successful or failed
+completion consumes its result. Abrupt process termination can lose in-memory
+telemetry.
+
+For a non-final drain, `Application::begin_flush` starts a coordinator without
+stopping the providers. A timed-out wait may be retried on the same handle.
+Only records submitted before the flush starts are candidates for that flush;
+stop producers before the final shutdown to drain accepted work.
 
 
 Query helpers return driver results and errors unchanged. SQL literals are

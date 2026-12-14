@@ -4,7 +4,7 @@ use crate::{
     payload::{PayloadClient, PayloadCounters, Signal as PayloadSignal},
     DeliveryConfig, PayloadStats,
 };
-use crate::{Namer, NamingError, Operation, Shutdown};
+use crate::{Flush, Namer, NamingError, Operation, Shutdown};
 #[cfg(feature = "sql")]
 use opentelemetry::metrics::MeterProvider;
 #[cfg(feature = "otlp-core")]
@@ -116,12 +116,41 @@ impl Application {
             namespace.into(),
         ))
     }
-    /// Flush all owned signals, even if one signal fails. No global state is changed.
+    /// Flush all owned signals concurrently, even if one signal fails or stalls.
+    /// This method waits for all flushes. No global state is changed.
     pub fn force_flush(&self) -> opentelemetry_sdk::error::OTelSdkResult {
-        let traces = self.tracer.force_flush();
-        let metrics = self.meter.force_flush();
-        let logs = self.logger.force_flush();
-        traces.and(metrics).and(logs)
+        std::thread::scope(|scope| {
+            let traces = scope.spawn(|| self.tracer.force_flush());
+            let metrics = scope.spawn(|| self.meter.force_flush());
+            let logs = scope.spawn(|| self.logger.force_flush());
+            let join = |result: std::thread::Result<opentelemetry_sdk::error::OTelSdkResult>,
+                        signal: &str| {
+                result.unwrap_or_else(|_| {
+                    Err(opentelemetry_sdk::error::OTelSdkError::InternalFailure(
+                        format!("{signal} flush panicked"),
+                    ))
+                })
+            };
+            let traces = join(traces.join(), "traces");
+            let metrics = join(metrics.join(), "metrics");
+            let logs = join(logs.join(), "logs");
+            traces.and(metrics).and(logs)
+        })
+    }
+
+    /// Start a flush on a coordinator thread without stopping the providers.
+    /// Keep the returned handle to wait or retry after a timeout. Producers may
+    /// continue, but records created after the flush starts are not guaranteed
+    /// to be included. Stop producers before final shutdown.
+    pub fn begin_flush(&self) -> std::io::Result<Flush> {
+        Flush::start(Self {
+            tracer: self.tracer.clone(),
+            meter: self.meter.clone(),
+            logger: self.logger.clone(),
+            names: self.names.clone(),
+            #[cfg(feature = "otlp-core")]
+            payload: self.payload.clone(),
+        })
     }
     /// Shut down all owned signals concurrently so a slow exporter cannot delay
     /// the other signals' final export. Stop application work before calling.

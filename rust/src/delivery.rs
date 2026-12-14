@@ -14,6 +14,42 @@ pub struct Shutdown {
     done: Receiver<OTelSdkResult>,
 }
 
+/// A pending flush of an application's owned providers.
+///
+/// Dropping the handle does not cancel the worker. Keep the process and the
+/// application alive until it completes if buffered records are needed.
+pub struct Flush {
+    done: Receiver<OTelSdkResult>,
+}
+
+fn wait_for(done: &Receiver<OTelSdkResult>, timeout: Duration) -> OTelSdkResult {
+    match done.recv_timeout(timeout) {
+        Ok(result) => result,
+        Err(RecvTimeoutError::Timeout) => Err(OTelSdkError::Timeout(timeout)),
+        Err(RecvTimeoutError::Disconnected) => Err(OTelSdkError::InternalFailure(
+            "telemetry worker stopped without a result".into(),
+        )),
+    }
+}
+
+impl Flush {
+    pub(crate) fn start(app: Application) -> std::io::Result<Self> {
+        let (report, done) = mpsc::sync_channel(1);
+        thread::Builder::new()
+            .name("gotel-flush".into())
+            .spawn(move || {
+                let _ = report.send(app.force_flush());
+            })?;
+        Ok(Self { done })
+    }
+
+    /// Wait for completion up to the deadline. A timeout can be retried;
+    /// a completed result is consumed.
+    pub fn wait(&self, timeout: Duration) -> OTelSdkResult {
+        wait_for(&self.done, timeout)
+    }
+}
+
 impl Shutdown {
     pub(crate) fn start(app: Application) -> std::io::Result<Self> {
         let (report, done) = mpsc::sync_channel(1);
@@ -25,15 +61,10 @@ impl Shutdown {
         Ok(Self { done })
     }
 
-    /// Wait at most the supplied duration. A timeout leaves the drain in progress.
-    pub fn wait(self, timeout: Duration) -> OTelSdkResult {
-        match self.done.recv_timeout(timeout) {
-            Ok(result) => result,
-            Err(RecvTimeoutError::Timeout) => Err(OTelSdkError::Timeout(timeout)),
-            Err(RecvTimeoutError::Disconnected) => Err(OTelSdkError::InternalFailure(
-                "telemetry shutdown worker stopped without a result".into(),
-            )),
-        }
+    /// Wait at most the supplied duration. A timeout leaves the drain in progress
+    /// and the handle may be used to wait again. A completed result is consumed.
+    pub fn wait(&self, timeout: Duration) -> OTelSdkResult {
+        wait_for(&self.done, timeout)
     }
 }
 
@@ -112,11 +143,73 @@ impl DeliveryConfig {
 mod tests {
     use super::*;
     use opentelemetry_sdk::{
-        logs::SdkLoggerProvider,
+        logs::{LogProcessor, SdkLogRecord, SdkLoggerProvider},
         metrics::SdkMeterProvider,
         trace::{SdkTracerProvider, SpanData, SpanProcessor},
     };
     use std::sync::Mutex;
+
+    #[derive(Debug)]
+    struct PausedFlush {
+        started: mpsc::Sender<()>,
+        resume: Mutex<Receiver<()>>,
+    }
+
+    impl SpanProcessor for PausedFlush {
+        fn on_start(&self, _: &mut opentelemetry_sdk::trace::Span, _: &opentelemetry::Context) {}
+        fn on_end(&self, _: SpanData) {}
+        fn force_flush(&self) -> OTelSdkResult {
+            self.started.send(()).unwrap();
+            self.resume
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(2))
+                .map_err(|_| OTelSdkError::Timeout(Duration::from_secs(2)))
+        }
+        fn shutdown_with_timeout(&self, _: Duration) -> OTelSdkResult {
+            Ok(())
+        }
+    }
+
+    #[derive(Debug)]
+    struct ObserveFlush(mpsc::Sender<()>);
+
+    impl LogProcessor for ObserveFlush {
+        fn emit(&self, _: &mut SdkLogRecord, _: &opentelemetry::InstrumentationScope) {}
+        fn force_flush(&self) -> OTelSdkResult {
+            self.0.send(()).unwrap();
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn slow_trace_flush_does_not_delay_log_flush() {
+        let (started, started_rx) = mpsc::channel();
+        let (resume, resume_rx) = mpsc::channel();
+        let (logs, logs_rx) = mpsc::channel();
+        let tracer = SdkTracerProvider::builder()
+            .with_span_processor(PausedFlush {
+                started,
+                resume: Mutex::new(resume_rx),
+            })
+            .build();
+        let logger = SdkLoggerProvider::builder()
+            .with_log_processor(ObserveFlush(logs))
+            .build();
+        let app =
+            Application::with_providers("flush-test", tracer, SdkMeterProvider::default(), logger)
+                .unwrap();
+        let worker = app.begin_flush().unwrap();
+        started_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+        let log_result = logs_rx.recv_timeout(Duration::from_secs(1));
+        assert!(matches!(
+            worker.wait(Duration::ZERO),
+            Err(OTelSdkError::Timeout(_))
+        ));
+        resume.send(()).unwrap();
+        log_result.unwrap();
+        worker.wait(Duration::from_secs(1)).unwrap();
+    }
 
     #[derive(Debug)]
     struct PausedShutdown {
@@ -174,6 +267,7 @@ mod tests {
         ));
         resume.send(()).unwrap();
         finished_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        draining.wait(Duration::from_secs(3)).unwrap();
     }
 
     #[derive(Debug)]
