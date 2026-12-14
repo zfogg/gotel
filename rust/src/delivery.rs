@@ -1,7 +1,7 @@
 use crate::Application;
 use opentelemetry_sdk::error::{OTelSdkError, OTelSdkResult};
 use std::{
-    sync::mpsc::{self, Receiver, RecvTimeoutError},
+    sync::mpsc::{self, Receiver, RecvTimeoutError, TryRecvError},
     thread,
     time::Duration,
 };
@@ -47,6 +47,18 @@ impl Flush {
     /// a completed result is consumed.
     pub fn wait(&self, timeout: Duration) -> OTelSdkResult {
         wait_for(&self.done, timeout)
+    }
+
+    /// Return a completed result without waiting, or `None` while flushing.
+    /// A completed result is consumed.
+    pub fn try_wait(&self) -> Option<OTelSdkResult> {
+        match self.done.try_recv() {
+            Ok(result) => Some(result),
+            Err(TryRecvError::Empty) => None,
+            Err(TryRecvError::Disconnected) => Some(Err(OTelSdkError::InternalFailure(
+                "telemetry worker stopped without a result".into(),
+            ))),
+        }
     }
 }
 
@@ -202,6 +214,7 @@ mod tests {
         let worker = app.begin_flush().unwrap();
         started_rx.recv_timeout(Duration::from_secs(1)).unwrap();
         let log_result = logs_rx.recv_timeout(Duration::from_secs(1));
+        assert!(worker.try_wait().is_none());
         assert!(matches!(
             worker.wait(Duration::ZERO),
             Err(OTelSdkError::Timeout(_))
