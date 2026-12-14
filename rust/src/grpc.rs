@@ -117,12 +117,14 @@ impl Application {
             )?,
             None => OtlpExporters::default(),
         };
+        let critical_span_names = config.critical_span_names;
         let resource = telemetry_resource(config.service_name, config.resources);
         Ok(Self::with_otlp_exporters(
             names,
             resource,
             delivery,
             payload,
+            critical_span_names,
             (
                 TransportExporter::select(http_traces, grpc_traces, &driver),
                 TransportExporter::select(http_metrics, grpc_metrics, &driver),

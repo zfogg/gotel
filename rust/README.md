@@ -87,6 +87,9 @@ Full queues drop incoming records so application threads can continue. Consider
 sampling and keeping records small when choosing limits. Hosts that configure
 signals independently can set ApplicationConfig::signals so disabled signals
 start no exporter workers. Enabled signals continue to export independently.
+Hosts may set `ApplicationConfig::critical_span_names` to sample matching
+spans regardless of the SDK sampler; other spans retain the SDK environment
+policy. Empty name fragments are ignored.
 
 Set `DeliveryConfig::max_request_bytes` to split large uncompressed OTLP/HTTP
 protobuf requests on the export worker. Each emitted request preserves resource

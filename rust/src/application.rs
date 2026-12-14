@@ -28,6 +28,65 @@ use opentelemetry_sdk::{
 #[cfg(feature = "otlp-core")]
 use std::sync::Arc;
 
+#[cfg(feature = "otlp-core")]
+#[derive(Clone, Debug)]
+struct CriticalSampler {
+    names: Vec<String>,
+    delegate: Box<dyn opentelemetry_sdk::trace::ShouldSample>,
+}
+
+#[cfg(feature = "otlp-core")]
+impl opentelemetry_sdk::trace::ShouldSample for CriticalSampler {
+    fn should_sample(
+        &self,
+        parent: Option<&Context>,
+        trace_id: opentelemetry::trace::TraceId,
+        name: &str,
+        kind: &SpanKind,
+        attributes: &[KeyValue],
+        links: &[opentelemetry::trace::Link],
+    ) -> opentelemetry_sdk::trace::SamplingResult {
+        if self.names.iter().any(|part| name.contains(part)) {
+            opentelemetry_sdk::trace::ShouldSample::should_sample(
+                &Sampler::AlwaysOn,
+                parent,
+                trace_id,
+                name,
+                kind,
+                attributes,
+                links,
+            )
+        } else {
+            self.delegate
+                .should_sample(parent, trace_id, name, kind, attributes, links)
+        }
+    }
+}
+
+#[cfg(all(test, feature = "otlp-core"))]
+mod sampling_tests {
+    use super::*;
+    use opentelemetry_sdk::trace::{SamplingDecision, ShouldSample};
+
+    #[test]
+    fn critical_names_override_delegate_and_other_names_keep_it() {
+        let sampler = CriticalSampler {
+            names: vec!["tradingkernel.".into()],
+            delegate: Box::new(Sampler::AlwaysOff),
+        };
+        let sample = |name| {
+            sampler
+                .should_sample(None, 1u128.into(), name, &SpanKind::Internal, &[], &[])
+                .decision
+        };
+        assert_eq!(
+            sample("stonkpile.tradingkernel.native"),
+            SamplingDecision::RecordAndSample
+        );
+        assert_eq!(sample("stonkpile.other"), SamplingDecision::Drop);
+    }
+}
+
 /// Owned SDK providers. Cloning provider handles is safe; shutdown is explicit.
 /// Construction never replaces OpenTelemetry's global providers or propagator.
 pub struct Application {
@@ -226,6 +285,9 @@ pub struct ApplicationConfig {
     pub bypass_proxy: bool,
     /// Signals enabled by the host. All three are enabled by default.
     pub signals: OtlpSignals,
+    /// Span-name fragments that are always sampled; other spans use the SDK's
+    /// environment-configured sampler. Empty fragments are ignored.
+    pub critical_span_names: Vec<String>,
 }
 #[cfg(feature = "otlp-core")]
 impl ApplicationConfig {
@@ -238,6 +300,7 @@ impl ApplicationConfig {
             resources: Vec::new(),
             bypass_proxy: false,
             signals: OtlpSignals::default(),
+            critical_span_names: Vec::new(),
         }
     }
 }
@@ -291,9 +354,15 @@ impl Application {
                 .unwrap_or(&config.service_name)
                 .clone(),
         )?;
+        let critical_span_names = config.critical_span_names;
         let resource = telemetry_resource(config.service_name, config.resources);
         Ok(Self::with_otlp_exporters(
-            names, resource, delivery, payload, exporters,
+            names,
+            resource,
+            delivery,
+            payload,
+            critical_span_names,
+            exporters,
         ))
     }
 
@@ -302,6 +371,7 @@ impl Application {
         resource: Resource,
         delivery: DeliveryConfig,
         payload: Option<Arc<PayloadCounters>>,
+        critical_span_names: Vec<String>,
         (trace_exporter, metric_exporter, log_exporter): (
             Option<impl SpanExporter + 'static>,
             Option<impl PushMetricExporter>,
@@ -313,6 +383,16 @@ impl Application {
         let mut logger = SdkLoggerProvider::builder().with_resource(resource);
 
         if let Some(exporter) = trace_exporter {
+            let names: Vec<_> = critical_span_names
+                .into_iter()
+                .filter(|name| !name.is_empty())
+                .collect();
+            if !names.is_empty() {
+                tracer = tracer.with_sampler(CriticalSampler {
+                    names,
+                    delegate: opentelemetry_sdk::trace::Config::default().sampler,
+                });
+            }
             let mut processor = BatchSpanProcessor::builder(exporter);
             if let Some(batch) = delivery.traces {
                 processor = processor.with_batch_config(
