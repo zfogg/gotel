@@ -78,6 +78,18 @@ impl Shutdown {
     pub fn wait(&self, timeout: Duration) -> OTelSdkResult {
         wait_for(&self.done, timeout)
     }
+
+    /// Return a completed result without waiting, or `None` while draining.
+    /// A completed result is consumed.
+    pub fn try_wait(&self) -> Option<OTelSdkResult> {
+        match self.done.try_recv() {
+            Ok(result) => Some(result),
+            Err(TryRecvError::Empty) => None,
+            Err(TryRecvError::Disconnected) => Some(Err(OTelSdkError::InternalFailure(
+                "telemetry worker stopped without a result".into(),
+            ))),
+        }
+    }
 }
 
 /// Explicit trace and log batch limits applied to the SDK's nonblocking queues.
@@ -160,6 +172,26 @@ mod tests {
         trace::{SdkTracerProvider, SpanData, SpanProcessor},
     };
     use std::sync::Mutex;
+
+    #[test]
+    fn shutdown_poll_is_nonblocking_and_reports_completion() {
+        let (send, done) = mpsc::sync_channel(1);
+        let shutdown = Shutdown { done };
+        assert!(shutdown.try_wait().is_none());
+        send.send(Ok(())).unwrap();
+        assert!(matches!(shutdown.try_wait(), Some(Ok(()))));
+    }
+
+    #[test]
+    fn shutdown_poll_reports_disconnected_worker() {
+        let (send, done) = mpsc::sync_channel(1);
+        let shutdown = Shutdown { done };
+        drop(send);
+        assert!(matches!(
+            shutdown.try_wait(),
+            Some(Err(OTelSdkError::InternalFailure(_)))
+        ));
+    }
 
     #[derive(Debug)]
     struct PausedFlush {
@@ -354,8 +386,8 @@ mod tests {
     #[test]
     fn a_saturated_export_queue_does_not_block_producers() {
         use opentelemetry::{
-            trace::{Span, Tracer, TracerProvider},
             Context,
+            trace::{Span, Tracer, TracerProvider},
         };
         use opentelemetry_sdk::trace::{BatchConfigBuilder, BatchSpanProcessor};
         let (started, started_rx) = mpsc::channel();
