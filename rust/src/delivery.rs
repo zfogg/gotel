@@ -253,6 +253,36 @@ mod tests {
     use std::sync::Mutex;
 
     #[test]
+    fn panic_hook_notifies_and_chains_previous_hook() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        static NOTIFIED: AtomicBool = AtomicBool::new(false);
+        static CHAINED: AtomicBool = AtomicBool::new(false);
+        if std::env::var_os("TEST_TELEMETRY_HOOK_CHILD").is_some() {
+            std::panic::set_hook(Box::new(|_| {
+                CHAINED.store(true, Ordering::Release);
+            }));
+            install_panic_flush_hook(|| {
+                NOTIFIED.store(true, Ordering::Release);
+            });
+            assert!(std::thread::spawn(|| panic!("fixture")).join().is_err());
+            assert!(NOTIFIED.load(Ordering::Acquire));
+            assert!(CHAINED.load(Ordering::Acquire));
+            return;
+        }
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "delivery::tests::panic_hook_notifies_and_chains_previous_hook",
+            ])
+            .env("TEST_TELEMETRY_HOOK_CHILD", "1")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed")
+        );
+    }
+
+    #[test]
     fn shutdown_poll_is_nonblocking_and_reports_completion() {
         let (send, done) = mpsc::sync_channel(1);
         let shutdown = Shutdown { done };
