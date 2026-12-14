@@ -1,18 +1,18 @@
 use crate::{
-    application::{http_exporters, telemetry_resource, OtlpExporters},
-    otlp_env::{EndpointDefaults, Signal},
     Application, ApplicationConfig, DeliveryConfig, InitError, Namer,
+    application::{OtlpExporters, http_exporters, telemetry_resource},
+    otlp_env::{EndpointDefaults, Signal},
 };
 use opentelemetry_otlp::{Protocol, WithExportConfig, WithTonicConfig};
 use opentelemetry_sdk::{
+    Resource,
     error::OTelSdkResult,
     logs::{LogBatch, LogExporter},
-    metrics::{data::ResourceMetrics, exporter::PushMetricExporter, Temporality},
+    metrics::{Temporality, data::ResourceMetrics, exporter::PushMetricExporter},
     trace::{SpanData, SpanExporter},
-    Resource,
 };
 use std::{
-    future::{poll_fn, Future},
+    future::{Future, poll_fn},
     sync::Arc,
     time::Duration,
 };
@@ -118,6 +118,7 @@ impl Application {
             None => OtlpExporters::default(),
         };
         let critical_span_names = config.critical_span_names;
+        let sampler = config.sampler;
         let resource = telemetry_resource(config.service_name, config.resources);
         Ok(Self::with_otlp_exporters(
             names,
@@ -125,6 +126,7 @@ impl Application {
             delivery,
             payload,
             critical_span_names,
+            sampler,
             (
                 TransportExporter::select(http_traces, grpc_traces, &driver),
                 TransportExporter::select(http_metrics, grpc_metrics, &driver),

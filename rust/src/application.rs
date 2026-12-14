@@ -1,29 +1,29 @@
 #[cfg(feature = "otlp-core")]
 use crate::{
+    DeliveryConfig, PayloadStats,
     otlp_env::{self, EndpointDefaults, Signal},
     payload::{PayloadClient, PayloadCounters, Signal as PayloadSignal},
-    DeliveryConfig, PayloadStats,
 };
 use crate::{Flush, Namer, NamingError, Operation, Shutdown};
-#[cfg(feature = "sql")]
-use opentelemetry::metrics::MeterProvider;
 #[cfg(feature = "otlp-core")]
 use opentelemetry::KeyValue;
+#[cfg(feature = "sql")]
+use opentelemetry::metrics::MeterProvider;
 use opentelemetry::{
-    trace::{SpanKind, TraceContextExt, Tracer, TracerProvider},
     Context,
+    trace::{SpanKind, TraceContextExt, Tracer, TracerProvider},
 };
 #[cfg(feature = "otlp-core")]
 use opentelemetry_otlp::Protocol;
-use opentelemetry_sdk::{
-    logs::SdkLoggerProvider, metrics::SdkMeterProvider, trace::SdkTracerProvider,
-};
 #[cfg(feature = "otlp-core")]
 use opentelemetry_sdk::{
-    logs::{BatchLogProcessor, LogExporter},
-    metrics::{exporter::PushMetricExporter, PeriodicReader},
-    trace::{BatchSpanProcessor, Sampler, SpanExporter},
     Resource,
+    logs::{BatchLogProcessor, LogExporter},
+    metrics::{PeriodicReader, exporter::PushMetricExporter},
+    trace::{BatchSpanProcessor, Sampler, SpanExporter},
+};
+use opentelemetry_sdk::{
+    logs::SdkLoggerProvider, metrics::SdkMeterProvider, trace::SdkTracerProvider,
 };
 #[cfg(feature = "otlp-core")]
 use std::sync::Arc;
@@ -328,6 +328,9 @@ pub struct ApplicationConfig {
     /// Span-name fragments that are always sampled; other spans use the SDK's
     /// environment-configured sampler. Empty fragments are ignored.
     pub critical_span_names: Vec<String>,
+    /// Optional resolved SDK sampler. When absent, standard OTEL environment
+    /// configuration determines the sampler as before.
+    pub sampler: Option<opentelemetry_sdk::trace::Sampler>,
 }
 #[cfg(feature = "otlp-core")]
 impl ApplicationConfig {
@@ -341,6 +344,7 @@ impl ApplicationConfig {
             bypass_proxy: false,
             signals: OtlpSignals::default(),
             critical_span_names: Vec::new(),
+            sampler: None,
         }
     }
 }
@@ -395,6 +399,7 @@ impl Application {
                 .clone(),
         )?;
         let critical_span_names = config.critical_span_names;
+        let sampler = config.sampler;
         let resource = telemetry_resource(config.service_name, config.resources);
         Ok(Self::with_otlp_exporters(
             names,
@@ -402,6 +407,7 @@ impl Application {
             delivery,
             payload,
             critical_span_names,
+            sampler,
             exporters,
         ))
     }
@@ -412,6 +418,7 @@ impl Application {
         delivery: DeliveryConfig,
         payload: Option<Arc<PayloadCounters>>,
         critical_span_names: Vec<String>,
+        sampler: Option<Sampler>,
         (trace_exporter, metric_exporter, log_exporter): (
             Option<impl SpanExporter + 'static>,
             Option<impl PushMetricExporter>,
@@ -430,8 +437,13 @@ impl Application {
             if !names.is_empty() {
                 tracer = tracer.with_sampler(CriticalSampler {
                     names,
-                    delegate: opentelemetry_sdk::trace::Config::default().sampler,
+                    delegate: sampler.map_or_else(
+                        || opentelemetry_sdk::trace::Config::default().sampler,
+                        |value| Box::new(value),
+                    ),
                 });
+            } else if let Some(sampler) = sampler {
+                tracer = tracer.with_sampler(sampler);
             }
             let mut processor = BatchSpanProcessor::builder(exporter);
             if let Some(batch) = delivery.traces {

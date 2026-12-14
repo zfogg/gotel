@@ -36,6 +36,9 @@ pub use grpc::{OtlpTransport, OtlpTransports};
 pub use naming::*;
 /// OpenTelemetry API types used by Gotel's public interface.
 pub use opentelemetry;
+/// SDK sampler choices accepted by application configuration.
+#[cfg(feature = "otlp-core")]
+pub use opentelemetry_sdk::trace::Sampler;
 pub use operation::*;
 pub use outcome::*;
 #[cfg(feature = "otlp-core")]
