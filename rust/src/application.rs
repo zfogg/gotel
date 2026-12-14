@@ -1,29 +1,29 @@
 #[cfg(feature = "otlp-core")]
 use crate::{
-    DeliveryConfig, PayloadStats,
     otlp_env::{self, EndpointDefaults, Signal},
     payload::{PayloadClient, PayloadCounters, Signal as PayloadSignal},
+    DeliveryConfig, PayloadStats,
 };
 use crate::{Flush, Namer, NamingError, Operation, Shutdown};
-#[cfg(feature = "otlp-core")]
-use opentelemetry::KeyValue;
 #[cfg(feature = "sql")]
 use opentelemetry::metrics::MeterProvider;
+#[cfg(feature = "otlp-core")]
+use opentelemetry::KeyValue;
 use opentelemetry::{
-    Context,
     trace::{SpanKind, TraceContextExt, Tracer, TracerProvider},
+    Context,
 };
 #[cfg(feature = "otlp-core")]
 use opentelemetry_otlp::Protocol;
-#[cfg(feature = "otlp-core")]
-use opentelemetry_sdk::{
-    Resource,
-    logs::{BatchLogProcessor, LogExporter},
-    metrics::{PeriodicReader, exporter::PushMetricExporter},
-    trace::{BatchSpanProcessor, Sampler, SpanExporter},
-};
 use opentelemetry_sdk::{
     logs::SdkLoggerProvider, metrics::SdkMeterProvider, trace::SdkTracerProvider,
+};
+#[cfg(feature = "otlp-core")]
+use opentelemetry_sdk::{
+    logs::{BatchLogProcessor, LogExporter},
+    metrics::{exporter::PushMetricExporter, PeriodicReader},
+    trace::{BatchSpanProcessor, Sampler, SpanExporter},
+    Resource,
 };
 #[cfg(feature = "otlp-core")]
 use std::sync::Arc;
@@ -272,14 +272,18 @@ impl Application {
     /// continue, but records created after the flush starts are not guaranteed
     /// to be included. Stop producers before final shutdown.
     pub fn begin_flush(&self) -> std::io::Result<Flush> {
-        Flush::start(Self {
+        Flush::start(self.background_copy())
+    }
+
+    pub(crate) fn background_copy(&self) -> Self {
+        Self {
             tracer: self.tracer.clone(),
             meter: self.meter.clone(),
             logger: self.logger.clone(),
             names: self.names.clone(),
             #[cfg(feature = "otlp-core")]
             payload: self.payload.clone(),
-        })
+        }
     }
     /// Shut down all owned signals concurrently so a slow exporter cannot delay
     /// the other signals' final export. Stop application work before calling.

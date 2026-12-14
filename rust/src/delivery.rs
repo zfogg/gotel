@@ -22,6 +22,68 @@ pub struct Flush {
     done: Receiver<OTelSdkResult>,
 }
 
+/// A dedicated, coalescing flush worker for rare failure paths.
+/// Requesting a flush never waits for the worker or exporter. Stop producers,
+/// then call `finish` on a thread allowed to wait before provider shutdown.
+pub struct FlushWorker {
+    sender: Option<mpsc::SyncSender<()>>,
+    worker: Option<thread::JoinHandle<OTelSdkResult>>,
+}
+
+impl FlushWorker {
+    pub fn new(app: &Application) -> std::io::Result<Self> {
+        let app = app.background_copy();
+        let (sender, receiver) = mpsc::sync_channel(1);
+        let worker = thread::Builder::new()
+            .name("gotel-failure-flush".into())
+            .spawn(move || {
+                let mut result = Ok(());
+                while receiver.recv().is_ok() {
+                    if let Err(error) = app.force_flush() {
+                        result = Err(error);
+                    }
+                }
+                result
+            })?;
+        Ok(Self {
+            sender: Some(sender),
+            worker: Some(worker),
+        })
+    }
+
+    /// Enqueue or coalesce a request without blocking the caller.
+    pub fn request(&self) {
+        if let Some(sender) = &self.sender {
+            let _ = sender.try_send(());
+        }
+    }
+
+    /// Close the queue and wait for queued flushes on the calling thread.
+    pub fn finish(mut self) -> OTelSdkResult {
+        drop(self.sender.take());
+        self.worker
+            .take()
+            .expect("worker exists until finish")
+            .join()
+            .unwrap_or_else(|_| {
+                Err(OTelSdkError::InternalFailure(
+                    "telemetry flush worker panicked".into(),
+                ))
+            })
+    }
+}
+
+/// Install during process startup to request a nonblocking flush for panics on
+/// any thread. The previous hook is retained and runs after the notification.
+/// Callers should install once and keep the notification valid for the process.
+pub fn install_panic_flush_hook(notify: fn()) {
+    let previous = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        notify();
+        previous(info);
+    }));
+}
+
 fn wait_for(done: &Receiver<OTelSdkResult>, timeout: Duration) -> OTelSdkResult {
     match done.recv_timeout(timeout) {
         Ok(result) => result,
@@ -269,6 +331,37 @@ mod tests {
     }
 
     #[test]
+    fn failure_flush_worker_coalesces_concurrent_requests_and_drains() {
+        let (started, started_rx) = mpsc::channel();
+        let (resume, resume_rx) = mpsc::channel();
+        let tracer = SdkTracerProvider::builder()
+            .with_span_processor(PausedFlush {
+                started,
+                resume: Mutex::new(resume_rx),
+            })
+            .build();
+        let app = Application::with_providers(
+            "worker-test",
+            tracer,
+            SdkMeterProvider::default(),
+            SdkLoggerProvider::builder().build(),
+        )
+        .unwrap();
+        let worker = FlushWorker::new(&app).unwrap();
+        worker.request();
+        started_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+        thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(|| worker.request());
+            }
+        });
+        resume.send(()).unwrap();
+        resume.send(()).unwrap();
+        worker.finish().unwrap();
+        assert_eq!(started_rx.try_iter().count(), 1);
+    }
+
+    #[test]
     fn slow_trace_flush_does_not_delay_log_flush() {
         let (started, started_rx) = mpsc::channel();
         let (resume, resume_rx) = mpsc::channel();
@@ -428,8 +521,8 @@ mod tests {
     #[test]
     fn a_saturated_export_queue_does_not_block_producers() {
         use opentelemetry::{
-            Context,
             trace::{Span, Tracer, TracerProvider},
+            Context,
         };
         use opentelemetry_sdk::trace::{BatchConfigBuilder, BatchSpanProcessor};
         let (started, started_rx) = mpsc::channel();
