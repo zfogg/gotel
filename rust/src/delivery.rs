@@ -1,7 +1,7 @@
 use crate::Application;
 use opentelemetry_sdk::error::{OTelSdkError, OTelSdkResult};
 use std::{
-    sync::mpsc::{self, Receiver, RecvTimeoutError, TryRecvError},
+    sync::mpsc::{self, Receiver, RecvTimeoutError, TryRecvError, TrySendError},
     thread,
     time::Duration,
 };
@@ -30,6 +30,17 @@ pub struct FlushWorker {
     worker: Option<thread::JoinHandle<OTelSdkResult>>,
 }
 
+/// Result of a nonblocking request to the failure-flush worker.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FlushRequest {
+    /// A new flush was placed in the worker's queue.
+    Queued,
+    /// A flush request is already pending in the queue.
+    Coalesced,
+    /// The worker has stopped and cannot accept a request.
+    Stopped,
+}
+
 impl FlushWorker {
     pub fn new(app: &Application) -> std::io::Result<Self> {
         let app = app.background_copy();
@@ -53,8 +64,19 @@ impl FlushWorker {
 
     /// Enqueue or coalesce a request without blocking the caller.
     pub fn request(&self) {
-        if let Some(sender) = &self.sender {
-            let _ = sender.try_send(());
+        let _ = self.try_request();
+    }
+
+    /// Enqueue without waiting, reporting whether the request was queued,
+    /// coalesced with a pending request, or could not reach the worker.
+    pub fn try_request(&self) -> FlushRequest {
+        let Some(sender) = &self.sender else {
+            return FlushRequest::Stopped;
+        };
+        match sender.try_send(()) {
+            Ok(()) => FlushRequest::Queued,
+            Err(TrySendError::Full(())) => FlushRequest::Coalesced,
+            Err(TrySendError::Disconnected(())) => FlushRequest::Stopped,
         }
     }
 
@@ -361,6 +383,20 @@ mod tests {
     }
 
     #[test]
+    fn flush_request_reports_queue_and_disconnection_without_waiting() {
+        let (sender, receiver) = mpsc::sync_channel(1);
+        let worker = FlushWorker {
+            sender: Some(sender),
+            worker: None,
+        };
+        assert_eq!(worker.try_request(), FlushRequest::Queued);
+        assert_eq!(worker.try_request(), FlushRequest::Coalesced);
+        assert_eq!(receiver.try_recv(), Ok(()));
+        drop(receiver);
+        assert_eq!(worker.try_request(), FlushRequest::Stopped);
+    }
+
+    #[test]
     fn failure_flush_worker_coalesces_concurrent_requests_and_drains() {
         let (started, started_rx) = mpsc::channel();
         let (resume, resume_rx) = mpsc::channel();
@@ -389,6 +425,39 @@ mod tests {
         resume.send(()).unwrap();
         worker.finish().unwrap();
         assert_eq!(started_rx.try_iter().count(), 1);
+    }
+
+    #[derive(Debug)]
+    struct FailingFlush;
+
+    impl SpanProcessor for FailingFlush {
+        fn on_start(&self, _: &mut opentelemetry_sdk::trace::Span, _: &opentelemetry::Context) {}
+        fn on_end(&self, _: SpanData) {}
+        fn force_flush(&self) -> OTelSdkResult {
+            Err(OTelSdkError::InternalFailure(
+                "fixture flush failure".into(),
+            ))
+        }
+        fn shutdown_with_timeout(&self, _: Duration) -> OTelSdkResult {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn failure_flush_worker_reports_failed_drain_at_finish() {
+        let tracer = SdkTracerProvider::builder()
+            .with_span_processor(FailingFlush)
+            .build();
+        let app = Application::with_providers(
+            "failure-test",
+            tracer,
+            SdkMeterProvider::default(),
+            SdkLoggerProvider::builder().build(),
+        )
+        .unwrap();
+        let worker = FlushWorker::new(&app).unwrap();
+        worker.request();
+        assert!(worker.finish().is_err());
     }
 
     #[test]

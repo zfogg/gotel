@@ -133,6 +133,16 @@ stopping the providers. A timed-out wait may be retried on the same handle.
 Only records submitted before the flush starts are candidates for that flush;
 stop producers before the final shutdown to drain accepted work.
 
+For rare failure paths, `FlushWorker::new(&app)` starts a dedicated worker with
+a one-request queue. `request()` never waits for an exporter; `try_request()`
+also reports `Queued`, `Coalesced`, or `Stopped`. A coalesced notification means
+there is already a request waiting, not that a specific record was exported.
+After an unwinding task has ended its spans, request another flush if needed.
+During orderly shutdown, stop producers and call `finish()` on a thread allowed
+to wait before shutting down the providers. It drains queued requests and
+returns any flush error. Neither a panic hook nor a background flush can
+guarantee delivery after abrupt process termination.
+
 
 Query helpers return driver results and errors unchanged. SQL literals are
 sanitized before export; malformed input omits query text and includes canonical
