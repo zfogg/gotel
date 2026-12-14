@@ -42,6 +42,14 @@ fn poll_for(done: &Receiver<OTelSdkResult>) -> Option<OTelSdkResult> {
     }
 }
 
+fn wait_until_done(done: &Receiver<OTelSdkResult>) -> OTelSdkResult {
+    done.recv().unwrap_or_else(|_| {
+        Err(OTelSdkError::InternalFailure(
+            "telemetry worker stopped without a result".into(),
+        ))
+    })
+}
+
 impl Flush {
     pub(crate) fn start(app: Application) -> std::io::Result<Self> {
         let (report, done) = mpsc::sync_channel(1);
@@ -62,11 +70,7 @@ impl Flush {
     /// Wait until the flush completes. Use this on a shutdown worker when
     /// provider shutdown must not race an in-progress flush.
     pub fn wait_until_finished(&self) -> OTelSdkResult {
-        self.done.recv().unwrap_or_else(|_| {
-            Err(OTelSdkError::InternalFailure(
-                "telemetry worker stopped without a result".into(),
-            ))
-        })
+        wait_until_done(&self.done)
     }
 
     /// Return a completed result without waiting, or `None` while flushing.
@@ -91,6 +95,11 @@ impl Shutdown {
     /// and the handle may be used to wait again. A completed result is consumed.
     pub fn wait(&self, timeout: Duration) -> OTelSdkResult {
         wait_for(&self.done, timeout)
+    }
+
+    /// Wait until shutdown completes. Call this on a thread allowed to block.
+    pub fn wait_until_finished(&self) -> OTelSdkResult {
+        wait_until_done(&self.done)
     }
 
     /// Return a completed result without waiting, or `None` while draining.
@@ -212,6 +221,16 @@ mod tests {
         drop(send);
         assert!(matches!(
             (Flush { done }).wait_until_finished(),
+            Err(OTelSdkError::InternalFailure(_))
+        ));
+    }
+
+    #[test]
+    fn shutdown_wait_until_finished_reports_worker_failure() {
+        let (send, done) = mpsc::sync_channel(1);
+        drop(send);
+        assert!(matches!(
+            (Shutdown { done }).wait_until_finished(),
             Err(OTelSdkError::InternalFailure(_))
         ));
     }
