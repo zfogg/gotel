@@ -46,7 +46,11 @@ impl opentelemetry_sdk::trace::ShouldSample for CriticalSampler {
         attributes: &[KeyValue],
         links: &[opentelemetry::trace::Link],
     ) -> opentelemetry_sdk::trace::SamplingResult {
-        if self.names.iter().any(|part| name.contains(part)) {
+        let retained = attributes.iter().any(|attribute| {
+            attribute.key.as_str() == "gotel.observation.retained"
+                && matches!(&attribute.value, opentelemetry::Value::Bool(true))
+        });
+        if retained || self.names.iter().any(|part| name.contains(part)) {
             opentelemetry_sdk::trace::ShouldSample::should_sample(
                 &Sampler::AlwaysOn,
                 parent,
@@ -84,6 +88,20 @@ mod sampling_tests {
             SamplingDecision::RecordAndSample
         );
         assert_eq!(sample("stonkpile.other"), SamplingDecision::Drop);
+        let retained = [KeyValue::new("gotel.observation.retained", true)];
+        assert_eq!(
+            sampler
+                .should_sample(
+                    None,
+                    1u128.into(),
+                    "stonkpile.other",
+                    &SpanKind::Internal,
+                    &retained,
+                    &[]
+                )
+                .decision,
+            SamplingDecision::RecordAndSample
+        );
     }
 }
 
