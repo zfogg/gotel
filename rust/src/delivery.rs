@@ -1,10 +1,27 @@
 use crate::Application;
 use opentelemetry_sdk::error::{OTelSdkError, OTelSdkResult};
 use std::{
+    cell::Cell,
+    panic::{catch_unwind, AssertUnwindSafe},
     sync::mpsc::{self, Receiver, RecvTimeoutError, TryRecvError, TrySendError},
     thread,
     time::Duration,
 };
+
+thread_local! {
+    static FLUSHING: Cell<bool> = const { Cell::new(false) };
+}
+
+fn guarded_flush(flush: impl FnOnce() -> OTelSdkResult) -> OTelSdkResult {
+    let previous = FLUSHING.with(|state| state.replace(true));
+    let result = catch_unwind(AssertUnwindSafe(flush)).unwrap_or_else(|_| {
+        Err(OTelSdkError::InternalFailure(
+            "telemetry exporter panicked during flush".into(),
+        ))
+    });
+    FLUSHING.with(|state| state.set(previous));
+    result
+}
 
 /// A pending drain of the application's owned OpenTelemetry providers.
 ///
@@ -50,7 +67,7 @@ impl FlushWorker {
             .spawn(move || {
                 let mut result = Ok(());
                 while receiver.recv().is_ok() {
-                    if let Err(error) = app.force_flush() {
+                    if let Err(error) = guarded_flush(|| app.force_flush()) {
                         result = Err(error);
                     }
                 }
@@ -101,7 +118,9 @@ impl FlushWorker {
 pub fn install_panic_flush_hook(notify: fn()) {
     let previous = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
-        notify();
+        if !FLUSHING.with(Cell::get) {
+            notify();
+        }
         previous(info);
     }));
 }
@@ -286,6 +305,10 @@ mod tests {
             install_panic_flush_hook(|| {
                 NOTIFIED.store(true, Ordering::Release);
             });
+            assert!(guarded_flush(|| panic!("exporter fixture")).is_err());
+            assert!(!NOTIFIED.load(Ordering::Acquire));
+            assert!(CHAINED.swap(false, Ordering::AcqRel));
+            assert!(guarded_flush(|| Ok(())).is_ok());
             assert!(std::thread::spawn(|| panic!("fixture")).join().is_err());
             assert!(NOTIFIED.load(Ordering::Acquire));
             assert!(CHAINED.load(Ordering::Acquire));
