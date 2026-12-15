@@ -142,6 +142,9 @@ During orderly shutdown, stop producers and call `finish()` on a thread allowed
 to wait before shutting down the providers. It drains queued requests and
 returns any flush error. Neither a panic hook nor a background flush can
 guarantee delivery after abrupt process termination.
+Alternatively, `begin_finish()` starts the drain on a coordinator thread and
+returns a handle that can be polled or waited on; finish that drain before
+shutting down the providers.
 If an exporter unwinds during a flush, the worker records an error and stays
 available for later requests. Its own panic does not enqueue another flush;
 the previous panic hook still runs.

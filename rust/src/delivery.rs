@@ -2,7 +2,7 @@ use crate::Application;
 use opentelemetry_sdk::error::{OTelSdkError, OTelSdkResult};
 use std::{
     cell::Cell,
-    panic::{catch_unwind, AssertUnwindSafe},
+    panic::{AssertUnwindSafe, catch_unwind},
     sync::mpsc::{self, Receiver, RecvTimeoutError, TryRecvError, TrySendError},
     thread,
     time::Duration,
@@ -114,6 +114,20 @@ impl FlushWorker {
                     "telemetry flush worker panicked".into(),
                 ))
             })
+    }
+
+    /// Stop accepting requests and drain on a coordinator thread. The
+    /// returned handle supports polling or waiting without blocking producers.
+    /// Stop producers before calling this method and wait for completion
+    /// before shutting down the providers.
+    pub fn begin_finish(self) -> std::io::Result<Flush> {
+        let (report, done) = mpsc::sync_channel(1);
+        thread::Builder::new()
+            .name("gotel-failure-flush-drain".into())
+            .spawn(move || {
+                let _ = report.send(self.finish());
+            })?;
+        Ok(Flush { done })
     }
 }
 
@@ -478,6 +492,36 @@ mod tests {
         assert_eq!(started_rx.try_iter().count(), 1);
     }
 
+    #[test]
+    fn failure_flush_worker_can_drain_asynchronously() {
+        let (started, started_rx) = mpsc::channel();
+        let (resume, resume_rx) = mpsc::channel();
+        let tracer = SdkTracerProvider::builder()
+            .with_span_processor(PausedFlush {
+                started,
+                resume: Mutex::new(resume_rx),
+            })
+            .build();
+        let app = Application::with_providers(
+            "worker-test",
+            tracer,
+            SdkMeterProvider::default(),
+            SdkLoggerProvider::builder().build(),
+        )
+        .unwrap();
+        let worker = FlushWorker::new(&app).unwrap();
+        worker.request();
+        started_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+        let drain = worker.begin_finish().unwrap();
+        assert!(drain.try_wait().is_none());
+        assert!(matches!(
+            drain.wait(Duration::ZERO),
+            Err(OTelSdkError::Timeout(_))
+        ));
+        resume.send(()).unwrap();
+        drain.wait(Duration::from_secs(1)).unwrap();
+    }
+
     #[derive(Debug)]
     struct FailingFlush;
 
@@ -671,8 +715,8 @@ mod tests {
     #[test]
     fn a_saturated_export_queue_does_not_block_producers() {
         use opentelemetry::{
-            trace::{Span, Tracer, TracerProvider},
             Context,
+            trace::{Span, Tracer, TracerProvider},
         };
         use opentelemetry_sdk::trace::{BatchConfigBuilder, BatchSpanProcessor};
         let (started, started_rx) = mpsc::channel();
