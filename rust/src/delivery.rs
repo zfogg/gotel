@@ -23,6 +23,19 @@ fn guarded_flush(flush: impl FnOnce() -> OTelSdkResult) -> OTelSdkResult {
     result
 }
 
+fn run_flush_worker(
+    receiver: Receiver<()>,
+    mut flush: impl FnMut() -> OTelSdkResult,
+) -> OTelSdkResult {
+    let mut result = Ok(());
+    while receiver.recv().is_ok() {
+        if let Err(error) = guarded_flush(&mut flush) {
+            result = Err(error);
+        }
+    }
+    result
+}
+
 /// A pending drain of the application's owned OpenTelemetry providers.
 ///
 /// Dropping this handle leaves the drain running. The process must remain
@@ -64,15 +77,7 @@ impl FlushWorker {
         let (sender, receiver) = mpsc::sync_channel(1);
         let worker = thread::Builder::new()
             .name("gotel-failure-flush".into())
-            .spawn(move || {
-                let mut result = Ok(());
-                while receiver.recv().is_ok() {
-                    if let Err(error) = guarded_flush(|| app.force_flush()) {
-                        result = Err(error);
-                    }
-                }
-                result
-            })?;
+            .spawn(move || run_flush_worker(receiver, || app.force_flush()))?;
         Ok(Self {
             sender: Some(sender),
             worker: Some(worker),
@@ -292,6 +297,29 @@ mod tests {
         trace::{SdkTracerProvider, SpanData, SpanProcessor},
     };
     use std::sync::Mutex;
+
+    #[test]
+    fn flush_worker_continues_after_exporter_panic() {
+        let (send, receive) = mpsc::sync_channel(1);
+        let (processed, seen) = mpsc::channel();
+        let worker = thread::spawn(move || {
+            let mut attempts = 0;
+            run_flush_worker(receive, || {
+                attempts += 1;
+                processed.send(attempts).unwrap();
+                if attempts == 1 {
+                    panic!("exporter fixture");
+                }
+                Ok(())
+            })
+        });
+        send.send(()).unwrap();
+        assert_eq!(seen.recv_timeout(Duration::from_secs(1)).unwrap(), 1);
+        send.send(()).unwrap();
+        assert_eq!(seen.recv_timeout(Duration::from_secs(1)).unwrap(), 2);
+        drop(send);
+        assert!(worker.join().unwrap().is_err());
+    }
 
     #[test]
     fn panic_hook_notifies_and_chains_previous_hook() {
