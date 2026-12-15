@@ -249,9 +249,15 @@ impl Application {
     /// This method waits for all flushes. No global state is changed.
     pub fn force_flush(&self) -> opentelemetry_sdk::error::OTelSdkResult {
         std::thread::scope(|scope| {
-            let traces = scope.spawn(|| self.tracer.force_flush());
-            let metrics = scope.spawn(|| self.meter.force_flush());
-            let logs = scope.spawn(|| self.logger.force_flush());
+            let traces = scope.spawn(|| {
+                crate::delivery::guarded_delivery("traces flush", || self.tracer.force_flush())
+            });
+            let metrics = scope.spawn(|| {
+                crate::delivery::guarded_delivery("metrics flush", || self.meter.force_flush())
+            });
+            let logs = scope.spawn(|| {
+                crate::delivery::guarded_delivery("logs flush", || self.logger.force_flush())
+            });
             let join = |result: std::thread::Result<opentelemetry_sdk::error::OTelSdkResult>,
                         signal: &str| {
                 result.unwrap_or_else(|_| {
@@ -289,9 +295,15 @@ impl Application {
     /// the other signals' final export. Stop application work before calling.
     pub fn shutdown(&self) -> opentelemetry_sdk::error::OTelSdkResult {
         std::thread::scope(|scope| {
-            let traces = scope.spawn(|| self.tracer.shutdown());
-            let metrics = scope.spawn(|| self.meter.shutdown());
-            let logs = scope.spawn(|| self.logger.shutdown());
+            let traces = scope.spawn(|| {
+                crate::delivery::guarded_delivery("traces shutdown", || self.tracer.shutdown())
+            });
+            let metrics = scope.spawn(|| {
+                crate::delivery::guarded_delivery("metrics shutdown", || self.meter.shutdown())
+            });
+            let logs = scope.spawn(|| {
+                crate::delivery::guarded_delivery("logs shutdown", || self.logger.shutdown())
+            });
             let traces = traces.join().unwrap_or_else(|_| {
                 Err(opentelemetry_sdk::error::OTelSdkError::InternalFailure(
                     "traces shutdown panicked".into(),

@@ -12,11 +12,14 @@ thread_local! {
     static FLUSHING: Cell<bool> = const { Cell::new(false) };
 }
 
-fn guarded_flush(flush: impl FnOnce() -> OTelSdkResult) -> OTelSdkResult {
+pub(crate) fn guarded_delivery(
+    operation: &str,
+    deliver: impl FnOnce() -> OTelSdkResult,
+) -> OTelSdkResult {
     let previous = FLUSHING.with(|state| state.replace(true));
-    let result = catch_unwind(AssertUnwindSafe(flush)).unwrap_or_else(|_| {
+    let result = catch_unwind(AssertUnwindSafe(deliver)).unwrap_or_else(|_| {
         Err(OTelSdkError::InternalFailure(
-            "telemetry exporter panicked during flush".into(),
+            format!("telemetry provider panicked during {operation}"),
         ))
     });
     FLUSHING.with(|state| state.set(previous));
@@ -29,7 +32,7 @@ fn run_flush_worker(
 ) -> OTelSdkResult {
     let mut result = Ok(());
     while receiver.recv().is_ok() {
-        if let Err(error) = guarded_flush(&mut flush) {
+        if let Err(error) = guarded_delivery("flush", &mut flush) {
             result = Err(error);
         }
     }
@@ -335,6 +338,20 @@ mod tests {
         assert!(worker.join().unwrap().is_err());
     }
 
+    #[derive(Debug)]
+    struct PanicDelivery;
+
+    impl SpanProcessor for PanicDelivery {
+        fn on_start(&self, _: &mut opentelemetry_sdk::trace::Span, _: &opentelemetry::Context) {}
+        fn on_end(&self, _: SpanData) {}
+        fn force_flush(&self) -> OTelSdkResult {
+            panic!("test flush panic")
+        }
+        fn shutdown_with_timeout(&self, _: Duration) -> OTelSdkResult {
+            panic!("test shutdown panic")
+        }
+    }
+
     #[test]
     fn panic_hook_notifies_and_chains_previous_hook() {
         use std::sync::atomic::{AtomicBool, Ordering};
@@ -347,10 +364,26 @@ mod tests {
             install_panic_flush_hook(|| {
                 NOTIFIED.store(true, Ordering::Release);
             });
-            assert!(guarded_flush(|| panic!("exporter fixture")).is_err());
+            assert!(guarded_delivery("flush", || panic!("exporter fixture")).is_err());
             assert!(!NOTIFIED.load(Ordering::Acquire));
             assert!(CHAINED.swap(false, Ordering::AcqRel));
-            assert!(guarded_flush(|| Ok(())).is_ok());
+            assert!(guarded_delivery("flush", || Ok(())).is_ok());
+            let tracer = SdkTracerProvider::builder()
+                .with_span_processor(PanicDelivery)
+                .build();
+            let app = Application::with_providers(
+                "panic-delivery-test",
+                tracer,
+                SdkMeterProvider::default(),
+                SdkLoggerProvider::builder().build(),
+            )
+            .unwrap();
+            assert!(app.force_flush().is_err());
+            assert!(!NOTIFIED.load(Ordering::Acquire));
+            assert!(CHAINED.swap(false, Ordering::AcqRel));
+            assert!(app.shutdown().is_err());
+            assert!(!NOTIFIED.load(Ordering::Acquire));
+            assert!(CHAINED.swap(false, Ordering::AcqRel));
             assert!(std::thread::spawn(|| panic!("fixture")).join().is_err());
             assert!(NOTIFIED.load(Ordering::Acquire));
             assert!(CHAINED.load(Ordering::Acquire));
