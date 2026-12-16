@@ -30,7 +30,7 @@ static APPLICATION: OnceLock<Application> = OnceLock::new();
 static STARTUP: Mutex<()> = Mutex::new(());
 struct WindowExporter {
     sender: mpsc::SyncSender<()>,
-    worker: std::thread::JoinHandle<()>,
+    worker: std::thread::JoinHandle<bool>,
     urgent: Arc<AtomicBool>,
 }
 
@@ -128,15 +128,9 @@ impl Runtime {
         let worker = std::thread::Builder::new()
             .name("otel-windows".into())
             .spawn(move || {
-                while receiver.recv().is_ok() {
-                    if worker_urgent.swap(false, Ordering::AcqRel) {
-                        if let Some(app) = APPLICATION.get() {
-                            let _ = app.force_flush();
-                        }
-                    } else {
-                        let _ = meter.force_flush();
-                    }
-                }
+                run_window_worker(receiver, &worker_urgent, || {
+                    APPLICATION.get().map_or(Ok(()), |app| app.force_flush())
+                }, || meter.force_flush())
             })?;
         APPLICATION
             .set(app)
@@ -156,6 +150,25 @@ impl Runtime {
     }
 }
 
+fn run_window_worker(
+    receiver: mpsc::Receiver<()>,
+    urgent: &AtomicBool,
+    mut flush_all: impl FnMut() -> opentelemetry_sdk::error::OTelSdkResult,
+    mut flush_metrics: impl FnMut() -> opentelemetry_sdk::error::OTelSdkResult,
+) -> bool {
+    let mut succeeded = true;
+    while receiver.recv().is_ok() {
+        let result = if urgent.swap(false, Ordering::AcqRel) {
+            crate::delivery::guarded_delivery("urgent window flush", &mut flush_all)
+        } else {
+            // A panicking exporter must not prevent later windows or panic drains.
+            crate::delivery::guarded_delivery("metric window flush", &mut flush_metrics)
+        };
+        succeeded &= result.is_ok();
+    }
+    succeeded
+}
+
 impl Drop for Runtime {
     fn drop(&mut self) {
         if self.active {
@@ -168,7 +181,7 @@ fn drain_windows(worker: Option<WindowExporter>) -> bool {
     match worker {
         Some(WindowExporter { sender, worker, .. }) => {
             drop(sender);
-            worker.join().is_ok()
+            worker.join().unwrap_or(false)
         }
         None => true,
     }
@@ -206,6 +219,47 @@ mod tests {
     use super::*;
 
     #[test]
+    fn window_worker_survives_a_panicking_metrics_flush() {
+        let (send, receive) = mpsc::channel();
+        let (completed, results) = mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let urgent = AtomicBool::new(false);
+            let mut calls = 0;
+            run_window_worker(receive, &urgent, || Ok(()), || {
+                calls += 1;
+                if calls == 1 {
+                    panic!("metric exporter fixture");
+                }
+                completed.send(calls).unwrap();
+                Ok(())
+            })
+        });
+        send.send(()).unwrap();
+        send.send(()).unwrap();
+        drop(send);
+        assert!(!worker.join().unwrap());
+        assert_eq!(results.try_recv().unwrap(), 2);
+    }
+
+    #[test]
+    fn urgent_flush_failure_is_reported_but_does_not_stop_later_windows() {
+        let (send, receive) = mpsc::channel();
+        send.send(()).unwrap();
+        send.send(()).unwrap();
+        drop(send);
+        let urgent = AtomicBool::new(true);
+        let mut later_windows = 0;
+        let succeeded = run_window_worker(receive, &urgent, || {
+            panic!("urgent exporter fixture")
+        }, || {
+            later_windows += 1;
+            Ok(())
+        });
+        assert!(!succeeded);
+        assert_eq!(later_windows, 1);
+    }
+
+    #[test]
     fn shutdown_drains_pending_window_before_worker_exits() {
         let (sender, receiver) = mpsc::sync_channel(1);
         let (done, finished) = mpsc::channel();
@@ -216,6 +270,7 @@ mod tests {
                 count += 1;
             }
             done.send(count).unwrap();
+            true
         });
         assert!(drain_windows(Some(WindowExporter {
             sender,
@@ -247,6 +302,7 @@ mod tests {
             receiver.recv().unwrap();
             started.send(()).unwrap();
             worker_resume.recv().unwrap();
+            true
         });
         worker_started.recv_timeout(Duration::from_secs(1)).unwrap();
         assert!(!drain_with_timeout(
