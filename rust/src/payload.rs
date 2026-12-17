@@ -154,8 +154,8 @@ impl<C: HttpClient> PayloadClient<C> {
             match sent {
                 Ok(received) if received.status().is_success() => {
                     match T::Reply::decode(received.body().clone()) {
-                        Ok(reply) => combined.accumulate(reply),
-                        Err(_) => {
+                        Ok(reply) if reply.valid() => combined.accumulate(reply),
+                        _ => {
                             self.counters.invalid_responses.fetch_add(1, Ordering::Relaxed);
                             invalid_reply = true;
                         }
@@ -196,6 +196,7 @@ impl<C: HttpClient> PayloadClient<C> {
 }
 
 trait Reply: Message + Default {
+    fn valid(&self) -> bool;
     fn accumulate(&mut self, next: Self);
     fn add_oversized(&mut self);
 }
@@ -205,6 +206,9 @@ trait Reply: Message + Default {
 macro_rules! combine_reply {
     ($response:ty, $partial:ty, $count:ident) => {
         impl Reply for $response {
+            fn valid(&self) -> bool {
+                self.partial_success.as_ref().is_none_or(|partial| partial.$count >= 0)
+            }
             fn add_oversized(&mut self) {
                 let partial = self.partial_success.get_or_insert_with(<$partial>::default);
                 partial.$count = partial.$count.saturating_add(1);
@@ -539,6 +543,28 @@ mod tests {
     }
 
     #[test]
+    fn negative_split_rejection_cannot_cancel_valid_rejections() {
+        #[derive(Debug, Default)]
+        struct InvalidCountClient(std::sync::atomic::AtomicU64);
+        #[async_trait]
+        impl HttpClient for InvalidCountClient {
+            async fn send_bytes(&self, _: Request<Bytes>) -> Result<Response<Bytes>, HttpError> {
+                let index = self.0.fetch_add(1, Ordering::Relaxed);
+                let body = ExportLogsServiceResponse { partial_success: Some(ExportLogsPartialSuccess {
+                    rejected_log_records: if index == 0 { 1 } else { -1 }, error_message: String::new(),
+                }) }.encode_to_vec();
+                Ok(Response::builder().status(200).body(body.into())?)
+            }
+        }
+        let client = PayloadClient { inner: InvalidCountClient::default(), signal: Signal::Logs,
+            max_bytes: Some(log_request(&[160]).encoded_len()), counters: Arc::new(PayloadCounters::default()) };
+        let response = futures::executor::block_on(client.send_bytes(request(log_request(&[160, 160])))).unwrap();
+        assert_eq!(response.status(), 422);
+        assert_eq!(client.counters.snapshot().invalid_responses, 1);
+        assert_eq!(client.inner.0.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
     fn split_transport_combines_collector_partial_successes() {
         #[derive(Debug, Default)]
         struct PartialClient(std::sync::atomic::AtomicU64);
@@ -563,6 +589,23 @@ mod tests {
         assert_eq!(partial.rejected_log_records, 3);
         assert_eq!(partial.error_message, "part 1");
         assert_eq!(client.inner.0.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn negative_rejection_counts_are_invalid_for_all_signals() {
+        let logs = ExportLogsServiceResponse { partial_success: Some(ExportLogsPartialSuccess {
+            rejected_log_records: -1, error_message: String::new(),
+        }) };
+        let traces = ExportTraceServiceResponse { partial_success: Some(ExportTracePartialSuccess {
+            rejected_spans: -1, error_message: String::new(),
+        }) };
+        let metrics = ExportMetricsServiceResponse { partial_success: Some(ExportMetricsPartialSuccess {
+            rejected_data_points: -1, error_message: String::new(),
+        }) };
+        assert!(!logs.valid());
+        assert!(!traces.valid());
+        assert!(!metrics.valid());
+        assert!(ExportLogsServiceResponse::default().valid());
     }
 
     #[test]
