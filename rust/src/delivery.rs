@@ -260,7 +260,8 @@ pub struct DeliveryConfig {
     pub request_timeout: Option<Duration>,
     /// Maximum encoded bytes per uncompressed OTLP/HTTP protobuf request.
     /// Oversized batches split at record boundaries. A record that cannot fit
-    /// by itself is counted and skipped.
+    /// by itself is counted and skipped. Compressed requests are rejected,
+    /// because their uncompressed size cannot be verified by this limiter.
     pub max_request_bytes: Option<usize>,
 }
 

@@ -69,11 +69,18 @@ impl<C: HttpClient> HttpClient for PayloadClient<C> {
         let Some(max_bytes) = self.max_bytes else {
             return self.inner.send_bytes(request).await;
         };
+        // A compressed body can be smaller than the limit even when its
+        // uncompressed protobuf is too large. Reject it before the length
+        // fast path so the configured uncompressed limit cannot be bypassed.
+        if request.headers().get("content-encoding")
+            .is_some_and(|encoding| !encoding.as_bytes().eq_ignore_ascii_case(b"identity")) {
+            self.counters.unsupported_requests.fetch_add(1, Ordering::Relaxed);
+            return Err("OTLP request byte limit requires uncompressed protobuf".into());
+        }
         if request.body().len() <= max_bytes {
             return self.inner.send_bytes(request).await;
         }
-        if request.headers().contains_key("content-encoding")
-            || request
+        if request
                 .headers()
                 .get("content-type")
                 .is_some_and(|header| header != "application/x-protobuf")
@@ -461,13 +468,16 @@ mod tests {
     }
 
     #[test]
-    fn leaves_small_payloads_untouched_and_rejects_oversized_compressed_payloads() {
+    fn leaves_small_payloads_untouched_and_rejects_compressed_payloads() {
         let small = log_request(&[160]);
         let size = small.encoded_len();
         let client = client(size, None);
         let original = request(small);
         let result = futures::executor::block_on(client.send_bytes(original.clone())).unwrap();
         assert!(result.status().is_success());
+        let mut compressed_small = request(log_request(&[1]));
+        compressed_small.headers_mut().insert("content-encoding", "gzip".parse().unwrap());
+        assert!(futures::executor::block_on(client.send_bytes(compressed_small)).is_err());
         let mut large = request(log_request(&[size * 8]));
         large
             .headers_mut()
@@ -477,7 +487,7 @@ mod tests {
             client.inner.requests.lock().unwrap()[0].body(),
             original.body()
         );
-        assert_eq!(client.counters.snapshot().unsupported_requests, 1);
+        assert_eq!(client.counters.snapshot().unsupported_requests, 2);
     }
 
     #[test]
