@@ -2,9 +2,9 @@ use async_trait::async_trait;
 use opentelemetry_http::{Bytes, HttpClient, HttpError, Request, Response};
 use opentelemetry_proto::tonic::{
     collector::{
-        logs::v1::{ExportLogsServiceRequest, ExportLogsServiceResponse},
-        metrics::v1::{ExportMetricsServiceRequest, ExportMetricsServiceResponse},
-        trace::v1::{ExportTraceServiceRequest, ExportTraceServiceResponse},
+        logs::v1::{ExportLogsPartialSuccess, ExportLogsServiceRequest, ExportLogsServiceResponse},
+        metrics::v1::{ExportMetricsPartialSuccess, ExportMetricsServiceRequest, ExportMetricsServiceResponse},
+        trace::v1::{ExportTracePartialSuccess, ExportTraceServiceRequest, ExportTraceServiceResponse},
     },
     logs::v1::{ResourceLogs, ScopeLogs},
     metrics::v1::{metric::Data, Metric, ResourceMetrics, ScopeMetrics},
@@ -122,6 +122,7 @@ impl<C: HttpClient> PayloadClient<C> {
         let mut response = None;
         let mut combined = T::Reply::default();
         let mut invalid_reply = None;
+        let mut dropped = false;
         while let Some(mut batch) = pending.pop() {
             if batch.encoded_len() > max_bytes {
                 if let Some(tail) = batch.split_off() {
@@ -131,6 +132,8 @@ impl<C: HttpClient> PayloadClient<C> {
                     self.counters
                         .oversized_records
                         .fetch_add(1, Ordering::Relaxed);
+                    combined.add_oversized();
+                    dropped = true;
                 }
                 continue;
             }
@@ -158,7 +161,15 @@ impl<C: HttpClient> PayloadClient<C> {
                 failure => return failure,
             }
         }
-        let mut response = response.ok_or("every OTLP record exceeded the request body limit")?;
+        let mut response = match response {
+            Some(response) => response,
+            // Retrying an individually oversized record cannot make it fit.
+            // Return OTLP partial success so the SDK reports the rejection
+            // without resending an impossible payload indefinitely.
+            None if dropped => Response::builder().status(200)
+                .header("content-type", "application/x-protobuf").body(Bytes::new())?,
+            None => return Err("split OTLP request produced no records".into()),
+        };
         *response.body_mut() = invalid_reply.unwrap_or_else(|| Bytes::from(combined.encode_to_vec()));
         response.headers_mut().remove("content-length");
         Ok(response)
@@ -167,13 +178,21 @@ impl<C: HttpClient> PayloadClient<C> {
 
 trait Reply: Message + Default {
     fn accumulate(&mut self, next: Self);
+    fn add_oversized(&mut self);
 }
 
 // Preserve a bounded diagnostic while summing every rejected count. OTLP
 // treats a zero count with a message as a warning, so retain that too.
 macro_rules! combine_reply {
-    ($response:ty, $count:ident) => {
+    ($response:ty, $partial:ty, $count:ident) => {
         impl Reply for $response {
+            fn add_oversized(&mut self) {
+                let partial = self.partial_success.get_or_insert_with(<$partial>::default);
+                partial.$count = partial.$count.saturating_add(1);
+                if partial.error_message.is_empty() {
+                    partial.error_message = "record exceeded the OTLP request byte limit".into();
+                }
+            }
             fn accumulate(&mut self, next: Self) {
                 if let Some(next) = next.partial_success {
                     if let Some(current) = &mut self.partial_success {
@@ -187,9 +206,9 @@ macro_rules! combine_reply {
         }
     };
 }
-combine_reply!(ExportTraceServiceResponse, rejected_spans);
-combine_reply!(ExportLogsServiceResponse, rejected_log_records);
-combine_reply!(ExportMetricsServiceResponse, rejected_data_points);
+combine_reply!(ExportTraceServiceResponse, ExportTracePartialSuccess, rejected_spans);
+combine_reply!(ExportLogsServiceResponse, ExportLogsPartialSuccess, rejected_log_records);
+combine_reply!(ExportMetricsServiceResponse, ExportMetricsPartialSuccess, rejected_data_points);
 
 trait Split: Message + Default {
     type Reply: Reply;
@@ -459,6 +478,47 @@ mod tests {
             original.body()
         );
         assert_eq!(client.counters.snapshot().unsupported_requests, 1);
+    }
+
+    #[test]
+    fn reports_oversized_records_without_retrying_them() {
+        let source = log_request(&[4096]);
+        let client = client(128, None);
+        let response = futures::executor::block_on(client.send_bytes(request(source))).unwrap();
+        assert_eq!(response.status(), 200);
+        let body = ExportLogsServiceResponse::decode(response.body().clone()).unwrap();
+        let partial = body.partial_success.unwrap();
+        assert_eq!(partial.rejected_log_records, 1);
+        assert!(partial.error_message.contains("byte limit"));
+        assert_eq!(client.counters.snapshot().oversized_records, 1);
+        assert!(client.inner.requests.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn split_transport_combines_collector_partial_successes() {
+        #[derive(Debug, Default)]
+        struct PartialClient(std::sync::atomic::AtomicU64);
+        #[async_trait]
+        impl HttpClient for PartialClient {
+            async fn send_bytes(&self, _: Request<Bytes>) -> Result<Response<Bytes>, HttpError> {
+                let index = self.0.fetch_add(1, Ordering::Relaxed) + 1;
+                let body = ExportLogsServiceResponse { partial_success: Some(ExportLogsPartialSuccess {
+                    rejected_log_records: index as i64, error_message: format!("part {index}"),
+                }) }.encode_to_vec();
+                Ok(Response::builder().status(200).header("content-length", body.len()).body(body.into())?)
+            }
+        }
+        let client = PayloadClient {
+            inner: PartialClient::default(), signal: Signal::Logs,
+            max_bytes: Some(log_request(&[160]).encoded_len()),
+            counters: Arc::new(PayloadCounters::default()),
+        };
+        let response = futures::executor::block_on(client.send_bytes(request(log_request(&[160, 160])))).unwrap();
+        assert!(response.headers().get("content-length").is_none());
+        let partial = ExportLogsServiceResponse::decode(response.body().clone()).unwrap().partial_success.unwrap();
+        assert_eq!(partial.rejected_log_records, 3);
+        assert_eq!(partial.error_message, "part 1");
+        assert_eq!(client.inner.0.load(Ordering::Relaxed), 2);
     }
 
     #[test]
