@@ -2,8 +2,9 @@ use async_trait::async_trait;
 use opentelemetry_http::{Bytes, HttpClient, HttpError, Request, Response};
 use opentelemetry_proto::tonic::{
     collector::{
-        logs::v1::ExportLogsServiceRequest, metrics::v1::ExportMetricsServiceRequest,
-        trace::v1::ExportTraceServiceRequest,
+        logs::v1::{ExportLogsServiceRequest, ExportLogsServiceResponse},
+        metrics::v1::{ExportMetricsServiceRequest, ExportMetricsServiceResponse},
+        trace::v1::{ExportTraceServiceRequest, ExportTraceServiceResponse},
     },
     logs::v1::{ResourceLogs, ScopeLogs},
     metrics::v1::{metric::Data, Metric, ResourceMetrics, ScopeMetrics},
@@ -119,6 +120,8 @@ impl<C: HttpClient> PayloadClient<C> {
         request.headers_mut().remove("content-length");
         let mut pending = vec![original];
         let mut response = None;
+        let mut combined = T::Reply::default();
+        let mut invalid_reply = None;
         while let Some(mut batch) = pending.pop() {
             if batch.encoded_len() > max_bytes {
                 if let Some(tail) = batch.split_off() {
@@ -136,12 +139,12 @@ impl<C: HttpClient> PayloadClient<C> {
             let sent = self.inner.send_bytes(part).await;
             match sent {
                 Ok(received) if received.status().is_success() => {
-                    if response
-                        .as_ref()
-                        .is_none_or(|r: &Response<Bytes>| r.body().is_empty())
-                    {
-                        response = Some(received);
+                    match T::Reply::decode(received.body().clone()) {
+                        Ok(reply) => combined.accumulate(reply),
+                        Err(_) if invalid_reply.is_none() => invalid_reply = Some(received.body().clone()),
+                        Err(_) => {}
                     }
+                    if response.is_none() { response = Some(received); }
                 }
                 _ if response.is_some() => {
                     // The SDK retries from the original encoded body. Once
@@ -155,11 +158,41 @@ impl<C: HttpClient> PayloadClient<C> {
                 failure => return failure,
             }
         }
-        response.ok_or_else(|| "every OTLP record exceeded the request body limit".into())
+        let mut response = response.ok_or("every OTLP record exceeded the request body limit")?;
+        *response.body_mut() = invalid_reply.unwrap_or_else(|| Bytes::from(combined.encode_to_vec()));
+        response.headers_mut().remove("content-length");
+        Ok(response)
     }
 }
 
+trait Reply: Message + Default {
+    fn accumulate(&mut self, next: Self);
+}
+
+// Preserve a bounded diagnostic while summing every rejected count. OTLP
+// treats a zero count with a message as a warning, so retain that too.
+macro_rules! combine_reply {
+    ($response:ty, $count:ident) => {
+        impl Reply for $response {
+            fn accumulate(&mut self, next: Self) {
+                if let Some(next) = next.partial_success {
+                    if let Some(current) = &mut self.partial_success {
+                        current.$count = current.$count.saturating_add(next.$count);
+                        if current.error_message.is_empty() { current.error_message = next.error_message; }
+                    } else {
+                        self.partial_success = Some(next);
+                    }
+                }
+            }
+        }
+    };
+}
+combine_reply!(ExportTraceServiceResponse, rejected_spans);
+combine_reply!(ExportLogsServiceResponse, rejected_log_records);
+combine_reply!(ExportMetricsServiceResponse, rejected_data_points);
+
 trait Split: Message + Default {
+    type Reply: Reply;
     fn split_off(&mut self) -> Option<Self>;
 }
 
@@ -170,9 +203,10 @@ fn second_half<T>(items: &mut Vec<T>) -> Option<Vec<T>> {
 // Divide at the resource or scope boundary when possible. When splitting within
 // a scope, repeat its metadata so collectors interpret each record identically.
 macro_rules! split_request {
-    ($request:ty, $resources:ident, $resource:ident, $scopes:ident,
+    ($request:ty, $reply:ty, $resources:ident, $resource:ident, $scopes:ident,
      $scope:ident, $records:ident, $split_record:expr) => {
         impl Split for $request {
+            type Reply = $reply;
             fn split_off(&mut self) -> Option<Self> {
                 if let Some(tail) = second_half(&mut self.$resources) {
                     return Some(Self { $resources: tail });
@@ -207,6 +241,7 @@ macro_rules! split_request {
 
 split_request!(
     ExportTraceServiceRequest,
+    ExportTraceServiceResponse,
     resource_spans,
     ResourceSpans,
     scope_spans,
@@ -216,6 +251,7 @@ split_request!(
 );
 split_request!(
     ExportLogsServiceRequest,
+    ExportLogsServiceResponse,
     resource_logs,
     ResourceLogs,
     scope_logs,
@@ -225,6 +261,7 @@ split_request!(
 );
 split_request!(
     ExportMetricsServiceRequest,
+    ExportMetricsServiceResponse,
     resource_metrics,
     ResourceMetrics,
     scope_metrics,
@@ -422,6 +459,43 @@ mod tests {
             original.body()
         );
         assert_eq!(client.counters.snapshot().unsupported_requests, 1);
+    }
+
+    #[test]
+    fn combines_rejections_and_warnings_from_every_split_response() {
+        use opentelemetry_proto::tonic::collector::{
+            logs::v1::ExportLogsPartialSuccess,
+            metrics::v1::ExportMetricsPartialSuccess,
+            trace::v1::ExportTracePartialSuccess,
+        };
+        let mut logs = ExportLogsServiceResponse::default();
+        logs.accumulate(ExportLogsServiceResponse { partial_success: Some(ExportLogsPartialSuccess {
+            rejected_log_records: 2, error_message: "first".into(),
+        }) });
+        logs.accumulate(ExportLogsServiceResponse { partial_success: Some(ExportLogsPartialSuccess {
+            rejected_log_records: 3, error_message: "second".into(),
+        }) });
+        let logs = ExportLogsServiceResponse::decode(logs.encode_to_vec().as_slice()).unwrap();
+        let partial = logs.partial_success.unwrap();
+        assert_eq!(partial.rejected_log_records, 5);
+        assert_eq!(partial.error_message, "first");
+
+        let mut traces = ExportTraceServiceResponse::default();
+        traces.accumulate(ExportTraceServiceResponse { partial_success: Some(ExportTracePartialSuccess {
+            rejected_spans: 0, error_message: "warning".into(),
+        }) });
+        assert_eq!(traces.partial_success.unwrap().error_message, "warning");
+
+        let mut metrics = ExportMetricsServiceResponse::default();
+        metrics.accumulate(ExportMetricsServiceResponse { partial_success: Some(ExportMetricsPartialSuccess {
+            rejected_data_points: i64::MAX, error_message: String::new(),
+        }) });
+        metrics.accumulate(ExportMetricsServiceResponse { partial_success: Some(ExportMetricsPartialSuccess {
+            rejected_data_points: 1, error_message: "full".into(),
+        }) });
+        let partial = metrics.partial_success.unwrap();
+        assert_eq!(partial.rejected_data_points, i64::MAX);
+        assert_eq!(partial.error_message, "full");
     }
 
     #[test]
