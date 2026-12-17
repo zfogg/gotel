@@ -67,6 +67,10 @@ impl Operation {
         if self.finished {
             return;
         }
+        // Mark completion before calling instrumentation. If a provider
+        // panics, unwinding drops this operation and must not call the same
+        // provider again while the thread is already panicking.
+        self.finished = true;
         result.apply(&self.context, error_type);
         if let Some(metrics) = &self.metrics {
             self.labels
@@ -77,7 +81,6 @@ impl Operation {
             metrics.count.add(1, &self.labels);
         }
         self.context.span().end();
-        self.finished = true;
     }
 }
 impl Drop for Operation {
@@ -91,5 +94,60 @@ impl Drop for Operation {
             },
             panicking.then_some("panic"),
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Application;
+    use opentelemetry::trace::SpanKind;
+    use opentelemetry_sdk::{
+        error::OTelSdkResult,
+        logs::SdkLoggerProvider,
+        metrics::SdkMeterProvider,
+        trace::{SdkTracerProvider, SpanData, SpanProcessor},
+    };
+    use std::{panic::AssertUnwindSafe, time::Duration};
+
+    #[derive(Debug)]
+    struct PanicOnEnd;
+
+    impl SpanProcessor for PanicOnEnd {
+        fn on_start(&self, _: &mut opentelemetry_sdk::trace::Span, _: &Context) {}
+        fn on_end(&self, _: SpanData) {
+            panic!("end fixture");
+        }
+        fn force_flush(&self) -> OTelSdkResult {
+            Ok(())
+        }
+        fn shutdown_with_timeout(&self, _: Duration) -> OTelSdkResult {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn panicking_completion_is_not_retried_on_drop() {
+        let tracer = SdkTracerProvider::builder()
+            .with_span_processor(PanicOnEnd)
+            .build();
+        let app = Application::with_providers(
+            "fixture",
+            tracer,
+            SdkMeterProvider::default(),
+            SdkLoggerProvider::builder().build(),
+        )
+        .unwrap();
+        let mut operation = app
+            .operation(&Context::new(), "work", SpanKind::Internal)
+            .unwrap();
+        let result = std::panic::catch_unwind(AssertUnwindSafe(|| {
+            operation.complete(Outcome::Success, None);
+        }));
+        assert!(result.is_err());
+        assert!(operation.finished);
+        // A second completion and Drop must not revisit the provider.
+        operation.complete(Outcome::Cancelled, None);
+        drop(operation);
     }
 }
