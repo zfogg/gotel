@@ -3,7 +3,7 @@ use opentelemetry_sdk::error::{OTelSdkError, OTelSdkResult};
 use std::{
     cell::Cell,
     panic::{AssertUnwindSafe, catch_unwind},
-    sync::mpsc::{self, Receiver, RecvTimeoutError, TryRecvError, TrySendError},
+    sync::{Arc, atomic::{AtomicBool, Ordering}, mpsc::{self, Receiver, RecvTimeoutError, TryRecvError, TrySendError}},
     thread,
     time::Duration,
 };
@@ -28,13 +28,23 @@ pub(crate) fn guarded_delivery(
 
 fn run_flush_worker(
     receiver: Receiver<()>,
+    urgent: &AtomicBool,
     mut flush: impl FnMut() -> OTelSdkResult,
 ) -> OTelSdkResult {
     let mut result = Ok(());
-    while receiver.recv().is_ok() {
-        if let Err(error) = guarded_delivery("flush", &mut flush) {
-            result = Err(error);
+    loop {
+        let notification = match receiver.recv_timeout(Duration::from_millis(50)) {
+            Ok(()) => true,
+            Err(RecvTimeoutError::Timeout) => false,
+            Err(RecvTimeoutError::Disconnected) => break,
+        };
+        let pending = urgent.swap(false, Ordering::AcqRel);
+        if notification || pending {
+            if let Err(error) = guarded_delivery("flush", &mut flush) { result = Err(error); }
         }
+    }
+    if urgent.swap(false, Ordering::AcqRel) {
+        if let Err(error) = guarded_delivery("final flush", &mut flush) { result = Err(error); }
     }
     result
 }
@@ -76,11 +86,19 @@ pub enum FlushRequest {
 
 impl FlushWorker {
     pub fn new(app: &Application) -> std::io::Result<Self> {
+        Self::with_request_flag(app, Arc::new(AtomicBool::new(false)))
+    }
+
+    /// Share a coalescing flag with panic hooks or other nonblocking producers.
+    /// Setting it to true requests a drain without taking a lock or sending on a
+    /// channel; an idle worker checks it within 50 ms. Stop producers before
+    /// finishing the worker so no request arrives after its final drain.
+    pub fn with_request_flag(app: &Application, urgent: Arc<AtomicBool>) -> std::io::Result<Self> {
         let app = app.background_copy();
         let (sender, receiver) = mpsc::sync_channel(1);
         let worker = thread::Builder::new()
             .name("gotel-failure-flush".into())
-            .spawn(move || run_flush_worker(receiver, || app.force_flush()))?;
+            .spawn(move || run_flush_worker(receiver, &urgent, || app.force_flush()))?;
         Ok(Self {
             sender: Some(sender),
             worker: Some(worker),
@@ -322,7 +340,7 @@ mod tests {
         let (processed, seen) = mpsc::channel();
         let worker = thread::spawn(move || {
             let mut attempts = 0;
-            run_flush_worker(receive, || {
+            run_flush_worker(receive, &AtomicBool::new(false), || {
                 attempts += 1;
                 processed.send(attempts).unwrap();
                 if attempts == 1 {
@@ -337,6 +355,34 @@ mod tests {
         assert_eq!(seen.recv_timeout(Duration::from_secs(1)).unwrap(), 2);
         drop(send);
         assert!(worker.join().unwrap().is_err());
+    }
+
+    #[test]
+    fn pending_flag_is_drained_after_channel_closes() {
+        let (sender, receiver) = mpsc::sync_channel(1);
+        drop(sender);
+        let flag = AtomicBool::new(true);
+        let mut calls = 0;
+        run_flush_worker(receiver, &flag, || { calls += 1; Ok(()) }).unwrap();
+        assert_eq!(calls, 1);
+        assert!(!flag.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn pending_flag_wakes_an_idle_worker_without_channel_notification() {
+        let (sender, receiver) = mpsc::sync_channel(1);
+        let flag = Arc::new(AtomicBool::new(false));
+        let worker_flag = Arc::clone(&flag);
+        let (flushed, observed) = mpsc::channel();
+        let worker = thread::spawn(move || run_flush_worker(receiver, &worker_flag, || {
+            flushed.send(()).unwrap();
+            Ok(())
+        }));
+        flag.store(true, Ordering::Release);
+        observed.recv_timeout(Duration::from_secs(1)).unwrap();
+        drop(sender);
+        worker.join().unwrap().unwrap();
+        assert!(observed.try_recv().is_err());
     }
 
     #[derive(Debug)]
