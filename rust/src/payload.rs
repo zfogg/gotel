@@ -23,8 +23,10 @@ pub struct PayloadStats {
     pub split_requests: u64,
     /// Individual records too big to send, including their resource and scope.
     pub oversized_records: u64,
-    /// Over-limit requests whose encoding could not be split.
+    /// Requests whose encoding cannot be handled under the configured limit.
     pub unsupported_requests: u64,
+    /// Successful split responses that were not valid OTLP protobuf replies.
+    pub invalid_responses: u64,
     /// Split requests that stopped after at least one part reached the collector.
     pub interrupted_requests: u64,
 }
@@ -34,6 +36,7 @@ pub(crate) struct PayloadCounters {
     split_requests: AtomicU64,
     oversized_records: AtomicU64,
     unsupported_requests: AtomicU64,
+    invalid_responses: AtomicU64,
     interrupted_requests: AtomicU64,
 }
 
@@ -43,6 +46,7 @@ impl PayloadCounters {
             split_requests: self.split_requests.load(Ordering::Relaxed),
             oversized_records: self.oversized_records.load(Ordering::Relaxed),
             unsupported_requests: self.unsupported_requests.load(Ordering::Relaxed),
+            invalid_responses: self.invalid_responses.load(Ordering::Relaxed),
             interrupted_requests: self.interrupted_requests.load(Ordering::Relaxed),
         }
     }
@@ -128,7 +132,7 @@ impl<C: HttpClient> PayloadClient<C> {
         let mut pending = vec![original];
         let mut response = None;
         let mut combined = T::Reply::default();
-        let mut invalid_reply = None;
+        let mut invalid_reply = false;
         let mut dropped = false;
         while let Some(mut batch) = pending.pop() {
             if batch.encoded_len() > max_bytes {
@@ -151,8 +155,10 @@ impl<C: HttpClient> PayloadClient<C> {
                 Ok(received) if received.status().is_success() => {
                     match T::Reply::decode(received.body().clone()) {
                         Ok(reply) => combined.accumulate(reply),
-                        Err(_) if invalid_reply.is_none() => invalid_reply = Some(received.body().clone()),
-                        Err(_) => {}
+                        Err(_) => {
+                            self.counters.invalid_responses.fetch_add(1, Ordering::Relaxed);
+                            invalid_reply = true;
+                        }
                     }
                     if response.is_none() { response = Some(received); }
                 }
@@ -168,6 +174,12 @@ impl<C: HttpClient> PayloadClient<C> {
                 failure => return failure,
             }
         }
+        if invalid_reply {
+            // Parts may already have been accepted. Do not cause the SDK to
+            // retry the original batch and duplicate them; report a permanent
+            // export failure instead of disguising a malformed reply as 200.
+            return Ok(Response::builder().status(422).body(Bytes::new())?);
+        }
         let mut response = match response {
             Some(response) => response,
             // Retrying an individually oversized record cannot make it fit.
@@ -177,7 +189,7 @@ impl<C: HttpClient> PayloadClient<C> {
                 .header("content-type", "application/x-protobuf").body(Bytes::new())?,
             None => return Err("split OTLP request produced no records".into()),
         };
-        *response.body_mut() = invalid_reply.unwrap_or_else(|| Bytes::from(combined.encode_to_vec()));
+        *response.body_mut() = Bytes::from(combined.encode_to_vec());
         response.headers_mut().remove("content-length");
         Ok(response)
     }
@@ -352,10 +364,10 @@ mod tests {
             } else {
                 200
             };
-            // A successful response body must not stop the splitter.
+            // An empty protobuf response represents full success.
             Ok(Response::builder()
                 .status(status)
-                .body(Bytes::from_static(b"ok"))?)
+                .body(Bytes::new())?)
         }
     }
 
@@ -502,6 +514,28 @@ mod tests {
         assert!(partial.error_message.contains("byte limit"));
         assert_eq!(client.counters.snapshot().oversized_records, 1);
         assert!(client.inner.requests.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn malformed_successful_split_reply_is_reported_without_retry() {
+        #[derive(Debug, Default)]
+        struct MalformedClient(std::sync::atomic::AtomicU64);
+        #[async_trait]
+        impl HttpClient for MalformedClient {
+            async fn send_bytes(&self, _: Request<Bytes>) -> Result<Response<Bytes>, HttpError> {
+                self.0.fetch_add(1, Ordering::Relaxed);
+                Ok(Response::builder().status(200).body(Bytes::from_static(b"not protobuf"))?)
+            }
+        }
+        let client = PayloadClient {
+            inner: MalformedClient::default(), signal: Signal::Logs,
+            max_bytes: Some(log_request(&[160]).encoded_len()),
+            counters: Arc::new(PayloadCounters::default()),
+        };
+        let response = futures::executor::block_on(client.send_bytes(request(log_request(&[160, 160])))).unwrap();
+        assert_eq!(response.status(), 422);
+        assert_eq!(client.inner.0.load(Ordering::Relaxed), 2);
+        assert_eq!(client.counters.snapshot().invalid_responses, 2);
     }
 
     #[test]
