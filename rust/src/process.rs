@@ -220,15 +220,24 @@ fn shutdown_providers(timeout: Duration) -> bool {
     let Some(app) = application() else {
         return true;
     };
-    let worker = WINDOW_EXPORT
-        .lock()
-        .ok()
-        .and_then(|mut mailbox| mailbox.take());
-    drain_with_timeout(worker, timeout, move || app.shutdown().is_ok())
+    drain_with_timeout_by(
+        || WINDOW_EXPORT.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).take(),
+        timeout,
+        move || app.shutdown().is_ok(),
+    )
 }
 
+#[cfg(test)]
 fn drain_with_timeout(
     worker: Option<WindowExporter>,
+    timeout: Duration,
+    shutdown: impl FnOnce() -> bool + Send + 'static,
+) -> bool {
+    drain_with_timeout_by(move || worker, timeout, shutdown)
+}
+
+fn drain_with_timeout_by(
+    take_worker: impl FnOnce() -> Option<WindowExporter> + Send + 'static,
     timeout: Duration,
     shutdown: impl FnOnce() -> bool + Send + 'static,
 ) -> bool {
@@ -236,7 +245,7 @@ fn drain_with_timeout(
     let shutdown = std::thread::Builder::new()
         .name("otel-shutdown".into())
         .spawn(move || {
-            let worker_ok = drain_windows(worker);
+            let worker_ok = drain_windows(take_worker());
             let providers_ok = shutdown();
             let _ = sender_result.send(worker_ok && providers_ok);
         });
@@ -388,6 +397,22 @@ mod tests {
             move || shutdown_done.send(()).is_ok(),
         ));
         resume.send(()).unwrap();
+        completed.recv_timeout(Duration::from_secs(1)).unwrap();
+    }
+
+    #[test]
+    fn timeout_includes_waiting_for_worker_registry() {
+        let registry = Arc::new(Mutex::new(()));
+        let guard = registry.lock().unwrap();
+        let coordinator_registry = Arc::clone(&registry);
+        let (done, completed) = mpsc::channel();
+        assert!(!drain_with_timeout_by(
+            move || { drop(coordinator_registry.lock().unwrap()); None },
+            Duration::ZERO,
+            move || done.send(()).is_ok(),
+        ));
+        assert!(completed.try_recv().is_err());
+        drop(guard);
         completed.recv_timeout(Duration::from_secs(1)).unwrap();
     }
 
