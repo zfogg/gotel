@@ -38,6 +38,8 @@ static WINDOW_EXPORT: Mutex<Option<WindowExporter>> = Mutex::new(None);
 // A panic must be recorded even if the registry is being locked by startup or
 // shutdown. The worker consumes this independently of the notification queue.
 static PANIC_FLUSH_PENDING: AtomicBool = AtomicBool::new(false);
+// Completed windows must survive registry contention just like panic drains.
+static WINDOW_FLUSH_PENDING: AtomicBool = AtomicBool::new(false);
 
 /// Own the registered providers for the life of a synchronous process entry point.
 pub struct Runtime {
@@ -131,7 +133,7 @@ impl Runtime {
         let worker = std::thread::Builder::new()
             .name("otel-windows".into())
             .spawn(move || {
-                run_window_worker(receiver, &worker_urgent, &PANIC_FLUSH_PENDING, || {
+                run_window_worker(receiver, &worker_urgent, &PANIC_FLUSH_PENDING, &WINDOW_FLUSH_PENDING, || {
                     APPLICATION.get().map_or(Ok(()), |app| app.force_flush())
                 }, || meter.force_flush())
             })?;
@@ -157,6 +159,7 @@ fn run_window_worker(
     receiver: mpsc::Receiver<()>,
     urgent: &AtomicBool,
     panic_pending: &AtomicBool,
+    window_pending: &AtomicBool,
     mut flush_all: impl FnMut() -> opentelemetry_sdk::error::OTelSdkResult,
     mut flush_metrics: impl FnMut() -> opentelemetry_sdk::error::OTelSdkResult,
 ) -> bool {
@@ -171,9 +174,10 @@ fn run_window_worker(
         };
         let requested = urgent.swap(false, Ordering::AcqRel);
         let panicked = panic_pending.swap(false, Ordering::AcqRel);
+        let window = window_pending.swap(false, Ordering::AcqRel);
         let result = if requested || panicked {
             crate::delivery::guarded_delivery("urgent window flush", &mut flush_all)
-        } else if notification {
+        } else if notification || window {
             // A panicking exporter must not prevent later windows or panic drains.
             crate::delivery::guarded_delivery("metric window flush", &mut flush_metrics)
         } else {
@@ -185,8 +189,11 @@ fn run_window_worker(
     // a wakeup from being queued. Drain that request before exiting anyway.
     let requested = urgent.swap(false, Ordering::AcqRel);
     let panicked = panic_pending.swap(false, Ordering::AcqRel);
+    let window = window_pending.swap(false, Ordering::AcqRel);
     if requested || panicked {
         succeeded &= crate::delivery::guarded_delivery("final urgent window flush", &mut flush_all).is_ok();
+    } else if window {
+        succeeded &= crate::delivery::guarded_delivery("final metric window flush", &mut flush_metrics).is_ok();
     }
     succeeded
 }
@@ -238,6 +245,17 @@ fn drain_with_timeout(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn shutdown_flushes_window_without_a_queued_notification() {
+        let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+        drop(sender);
+        let window = AtomicBool::new(true);
+        let mut flushes = 0;
+        assert!(run_window_worker(receiver, &AtomicBool::new(false), &AtomicBool::new(false), &window,
+            || Ok(()), || { flushes += 1; Ok(()) }));
+        assert_eq!(flushes, 1);
+        assert!(!window.load(Ordering::Acquire));
+    }
     use super::*;
 
     #[test]
@@ -247,7 +265,7 @@ mod tests {
         let urgent = AtomicBool::new(false);
         let panic_pending = AtomicBool::new(true);
         let mut flushes = 0;
-        assert!(run_window_worker(receiver, &urgent, &panic_pending, || {
+        assert!(run_window_worker(receiver, &urgent, &panic_pending, &AtomicBool::new(false), || {
             flushes += 1;
             Ok(())
         }, || Ok(())));
@@ -262,7 +280,7 @@ mod tests {
         let pending = Arc::new(AtomicBool::new(false));
         let worker_pending = Arc::clone(&pending);
         let worker = std::thread::spawn(move || {
-            run_window_worker(receiver, &AtomicBool::new(false), &worker_pending, || {
+            run_window_worker(receiver, &AtomicBool::new(false), &worker_pending, &AtomicBool::new(false), || {
                 flushed.try_send(()).unwrap();
                 Ok(())
             }, || Ok(()))
@@ -280,7 +298,7 @@ mod tests {
         let worker = std::thread::spawn(move || {
             let urgent = AtomicBool::new(false);
             let mut calls = 0;
-            run_window_worker(receive, &urgent, &AtomicBool::new(false), || Ok(()), || {
+            run_window_worker(receive, &urgent, &AtomicBool::new(false), &AtomicBool::new(false), || Ok(()), || {
                 calls += 1;
                 if calls == 1 {
                     panic!("metric exporter fixture");
@@ -304,7 +322,7 @@ mod tests {
         drop(send);
         let urgent = AtomicBool::new(true);
         let mut later_windows = 0;
-        let succeeded = run_window_worker(receive, &urgent, &AtomicBool::new(false), || {
+        let succeeded = run_window_worker(receive, &urgent, &AtomicBool::new(false), &AtomicBool::new(false), || {
             panic!("urgent exporter fixture")
         }, || {
             later_windows += 1;
@@ -443,6 +461,7 @@ pub fn meter(scope: &'static str) -> Option<Meter> {
 /// Request a collection on the background worker after recording a metric window.
 /// A pending notification coalesces requests while the collector is busy.
 pub fn export_completed_windows() {
+    WINDOW_FLUSH_PENDING.store(true, Ordering::Release);
     if let Ok(mailbox) = WINDOW_EXPORT.try_lock() {
         if let Some(worker) = mailbox.as_ref() {
             let _ = worker.sender.try_send(());
