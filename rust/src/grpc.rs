@@ -165,7 +165,7 @@ fn grpc_exporters(
                 if let Some(endpoint) = endpoint {
                     builder = builder.with_endpoint(endpoint);
                 }
-                if let Some(timeout) = delivery.request_timeout {
+                if let Some(timeout) = delivery.request_timeout_for(signal) {
                     builder = builder.with_timeout(timeout);
                 }
                 Some(builder.build()?)

@@ -591,7 +591,7 @@ pub(crate) fn http_exporters(
                         .with_http()
                         .with_protocol(protocol)
                         .with_http_client(PayloadClient {
-                            inner: signal.http_client(bypass_proxy, delivery.request_timeout)?,
+                            inner: signal.http_client(bypass_proxy, delivery.request_timeout_for(signal))?,
                             signal: PayloadSignal::$signal,
                             max_bytes: delivery.max_request_bytes,
                             counters: Arc::clone(&payload),
@@ -599,7 +599,7 @@ pub(crate) fn http_exporters(
                     if let Some(base) = endpoint {
                         builder = builder.with_endpoint(signal_endpoint(base, signal.path())?);
                     }
-                    if let Some(timeout) = delivery.request_timeout {
+                    if let Some(timeout) = delivery.request_timeout_for(signal) {
                         builder = builder.with_timeout(timeout);
                     }
                     Some(builder.build()?)

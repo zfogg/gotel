@@ -307,6 +307,8 @@ pub struct DeliveryConfig {
     pub metric_interval: Option<Duration>,
     /// Timeout for a single OTLP request.
     pub request_timeout: Option<Duration>,
+    /// Fallback for each signal without an explicit timeout or OTEL setting.
+    pub default_request_timeout: Option<Duration>,
     /// Maximum encoded bytes per uncompressed OTLP/HTTP protobuf request.
     /// Oversized batches split at record boundaries. A record that cannot fit
     /// by itself is counted and skipped. Compressed requests are rejected,
@@ -316,17 +318,21 @@ pub struct DeliveryConfig {
 
 #[cfg(feature = "otlp-core")]
 impl DeliveryConfig {
-    /// Apply an application timeout when no configured OTEL timeout is present.
-    /// An explicit timeout already in this delivery configuration is preserved.
+    /// Apply an application fallback separately to each signal without an
+    /// explicit delivery timeout or a signal-specific/global OTEL timeout.
     pub fn with_default_request_timeout(mut self, timeout: Duration) -> Self {
-        if self.request_timeout.is_none()
-            && !crate::otlp_env::Signal::ALL
-                .iter()
-                .any(|signal| signal.has_setting("TIMEOUT"))
-        {
-            self.request_timeout = Some(timeout);
-        }
+        self.default_request_timeout = Some(timeout);
         self
+    }
+
+    fn timeout_for_setting(self, has_otel_timeout: bool) -> Option<Duration> {
+        self.request_timeout.or_else(|| {
+            if has_otel_timeout { None } else { self.default_request_timeout }
+        })
+    }
+
+    pub(crate) fn request_timeout_for(self, signal: crate::otlp_env::Signal) -> Option<Duration> {
+        self.timeout_for_setting(signal.has_setting("TIMEOUT"))
     }
 
     pub(crate) fn validate(self) -> Result<(), crate::InitError> {
@@ -346,6 +352,7 @@ impl DeliveryConfig {
         for (name, timeout) in [
             ("metric interval", self.metric_interval),
             ("request timeout", self.request_timeout),
+            ("default request timeout", self.default_request_timeout),
         ] {
             if timeout.is_some_and(|value| value.is_zero()) {
                 return Err(format!("OpenTelemetry {name} must be positive").into());
@@ -357,6 +364,22 @@ impl DeliveryConfig {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(feature = "otlp-core")]
+    #[test]
+    fn default_request_timeout_is_resolved_per_signal() {
+        use super::DeliveryConfig;
+        use std::time::Duration;
+        let fallback = Duration::from_secs(2);
+        let explicit = Duration::from_secs(7);
+        let config = DeliveryConfig::default().with_default_request_timeout(fallback);
+        assert_eq!(config.timeout_for_setting(false), Some(fallback));
+        assert_eq!(config.timeout_for_setting(true), None);
+        let configured = DeliveryConfig { request_timeout: Some(explicit), ..config };
+        assert_eq!(configured.timeout_for_setting(false), Some(explicit));
+        assert_eq!(configured.timeout_for_setting(true), Some(explicit));
+        assert!(DeliveryConfig::default().with_default_request_timeout(Duration::ZERO).validate().is_err());
+    }
+
     use super::*;
     use opentelemetry_sdk::{
         logs::{LogProcessor, SdkLogRecord, SdkLoggerProvider},
