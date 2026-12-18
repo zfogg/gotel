@@ -76,8 +76,8 @@ impl<C: HttpClient> HttpClient for PayloadClient<C> {
         // A compressed body can be smaller than the limit even when its
         // uncompressed protobuf is too large. Reject it before the length
         // fast path so the configured uncompressed limit cannot be bypassed.
-        if request.headers().get("content-encoding")
-            .is_some_and(|encoding| !encoding.as_bytes().eq_ignore_ascii_case(b"identity")) {
+        if request.headers().get_all("content-encoding").iter()
+            .any(|encoding| !encoding.as_bytes().eq_ignore_ascii_case(b"identity")) {
             self.counters.unsupported_requests.fetch_add(1, Ordering::Relaxed);
             return Err("OTLP request byte limit requires uncompressed protobuf".into());
         }
@@ -494,6 +494,10 @@ mod tests {
         let mut compressed_small = request(log_request(&[1]));
         compressed_small.headers_mut().insert("content-encoding", "gzip".parse().unwrap());
         assert!(futures::executor::block_on(client.send_bytes(compressed_small)).is_err());
+        let mut repeated = request(log_request(&[1]));
+        repeated.headers_mut().append("content-encoding", "identity".parse().unwrap());
+        repeated.headers_mut().append("content-encoding", "gzip".parse().unwrap());
+        assert!(futures::executor::block_on(client.send_bytes(repeated)).is_err());
         let mut large = request(log_request(&[size * 8]));
         large
             .headers_mut()
@@ -503,7 +507,7 @@ mod tests {
             client.inner.requests.lock().unwrap()[0].body(),
             original.body()
         );
-        assert_eq!(client.counters.snapshot().unsupported_requests, 2);
+        assert_eq!(client.counters.snapshot().unsupported_requests, 3);
     }
 
     #[test]
