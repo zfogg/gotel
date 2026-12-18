@@ -86,8 +86,9 @@ impl<C: HttpClient> HttpClient for PayloadClient<C> {
         }
         if request
                 .headers()
-                .get("content-type")
-                .is_some_and(|header| header != "application/x-protobuf")
+                .get_all("content-type")
+                .iter()
+                .any(|header| header != "application/x-protobuf")
         {
             self.counters
                 .unsupported_requests
@@ -503,11 +504,14 @@ mod tests {
             .headers_mut()
             .insert("content-encoding", "gzip".parse().unwrap());
         assert!(futures::executor::block_on(client.send_bytes(large)).is_err());
+        let mut mixed_type = request(log_request(&[size * 8]));
+        mixed_type.headers_mut().append("content-type", "application/json".parse().unwrap());
+        assert!(futures::executor::block_on(client.send_bytes(mixed_type)).is_err());
         assert_eq!(
             client.inner.requests.lock().unwrap()[0].body(),
             original.body()
         );
-        assert_eq!(client.counters.snapshot().unsupported_requests, 3);
+        assert_eq!(client.counters.snapshot().unsupported_requests, 4);
     }
 
     #[test]
