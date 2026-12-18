@@ -77,7 +77,7 @@ pub struct FlushWorker {
 /// Cloneable, lock-free flush notification for producer and panic paths.
 /// Stop producers before finishing the worker; a request made after it exits
 /// cannot be delivered. This handle does not keep the worker alive.
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub struct FlushSignal {
     urgent: Arc<AtomicBool>,
 }
@@ -104,6 +104,12 @@ pub enum FlushRequest {
 impl FlushWorker {
     pub fn new(app: &Application) -> std::io::Result<Self> {
         Self::with_request_flag(app, Arc::new(AtomicBool::new(false)))
+    }
+
+    /// Attach a reusable signal to this worker. The same signal may be used
+    /// for a replacement worker after the previous worker has finished.
+    pub fn with_signal(app: &Application, signal: &FlushSignal) -> std::io::Result<Self> {
+        Self::with_request_flag(app, Arc::clone(&signal.urgent))
     }
 
     /// Share a coalescing flag with panic hooks or other nonblocking producers.
@@ -568,8 +574,8 @@ mod tests {
 
     #[test]
     fn cloned_flush_signals_coalesce_without_a_channel() {
-        let urgent = Arc::new(AtomicBool::new(false));
-        let first = FlushSignal { urgent: Arc::clone(&urgent) };
+        let first = FlushSignal::default();
+        let urgent = Arc::clone(&first.urgent);
         let second = first.clone();
         assert!(first.request());
         assert!(!second.request());
