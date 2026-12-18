@@ -137,6 +137,11 @@ For rare failure paths, `FlushWorker::new(&app)` starts a dedicated worker with
 a one-request queue. `request()` never waits for an exporter; `try_request()`
 also reports `Queued`, `Coalesced`, or `Stopped`. A coalesced notification means
 there is already a request waiting, not that a specific record was exported.
+For a lock-free notification from many producers, clone `worker.signal()` and
+call `signal.request()`. Its atomic flag coalesces requests and the worker checks
+it within 50 ms. The signal does not keep the worker alive or confirm export.
+To reuse a signal after a restart, finish the old worker before attaching the
+signal to the replacement with `FlushWorker::with_signal`.
 After an unwinding task has ended its spans, request another flush if needed.
 During orderly shutdown, stop producers and call `finish()` on a thread allowed
 to wait before shutting down the providers. It drains queued requests and

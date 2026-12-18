@@ -75,8 +75,9 @@ pub struct FlushWorker {
 }
 
 /// Cloneable, lock-free flush notification for producer and panic paths.
-/// Stop producers before finishing the worker; a request made after it exits
-/// cannot be delivered. This handle does not keep the worker alive.
+/// Stop producers before finishing the worker. This handle does not keep the
+/// worker alive; a request while no worker is attached remains pending until a
+/// replacement is attached, and is lost if no replacement ever starts.
 #[derive(Clone, Default)]
 pub struct FlushSignal {
     urgent: Arc<AtomicBool>,
@@ -600,6 +601,24 @@ mod tests {
         });
         assert_eq!(first.load(Ordering::Relaxed), 1);
         assert!(signal.urgent.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn flush_signal_can_be_reattached_to_a_replacement_worker() {
+        let (sent, observed) = mpsc::channel();
+        let logger = SdkLoggerProvider::builder().with_log_processor(ObserveFlush(sent)).build();
+        let app = Application::with_providers(
+            "signal-restart", SdkTracerProvider::builder().build(),
+            SdkMeterProvider::default(), logger,
+        ).unwrap();
+        let signal = FlushSignal::default();
+        for _ in 0..2 {
+            let worker = FlushWorker::with_signal(&app, &signal).unwrap();
+            assert!(signal.request());
+            worker.finish().unwrap();
+            assert!(observed.try_recv().is_ok());
+        }
+        assert!(observed.try_recv().is_err());
     }
 
     #[test]
