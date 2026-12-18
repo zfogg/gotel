@@ -315,6 +315,17 @@ fn exports_only_the_signals_selected_by_the_host() {
 }
 
 #[test]
+fn all_grpc_transports_reject_an_unenforceable_byte_limit() {
+    let result = Application::otlp_mixed(
+        ApplicationConfig::new("grpc-byte-limit"),
+        DeliveryConfig { max_request_bytes: Some(4096), ..DeliveryConfig::default() },
+        [Some(opentelemetry_otlp::Protocol::Grpc), None, None],
+        crate::otlp_env::EndpointDefaults::default(),
+    );
+    assert!(result.is_err());
+}
+
+#[test]
 fn routes_mixed_protocols_to_their_signal_endpoints() {
     use crate::otlp_tests::TestHttpCollector;
     use prost::Message;

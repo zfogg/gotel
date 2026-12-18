@@ -68,7 +68,8 @@ impl Application {
 
     /// Build enabled signals with independent OTLP transports. Endpoint and
     /// header overrides still follow the SDK's per-signal environment rules.
-    /// The HTTP payload limit applies only to HTTP exporters.
+    /// The HTTP payload limit applies only to HTTP exporters. A byte limit
+    /// with only gRPC exporters is rejected because it cannot be enforced.
     pub fn otlp_with_transports(
         config: ApplicationConfig,
         delivery: DeliveryConfig,
@@ -93,6 +94,12 @@ impl Application {
         defaults: EndpointDefaults<'_>,
     ) -> Result<Self, InitError> {
         delivery.validate()?;
+        if delivery.max_request_bytes.is_some()
+            && protocols.contains(&Some(Protocol::Grpc))
+            && !protocols.contains(&Some(Protocol::HttpBinary))
+        {
+            return Err("OTLP request byte splitting requires an HTTP/protobuf exporter".into());
+        }
         let names = Namer::new(
             config
                 .span_namespace
