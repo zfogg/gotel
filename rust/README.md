@@ -92,6 +92,14 @@ spans regardless of the SDK sampler; other spans retain the SDK environment
 policy. When this policy is enabled, a span with the boolean attribute
 `gotel.observation.retained` is sampled as well. Empty name fragments are ignored.
 
+Use `DeliveryConfig::with_default_request_timeout(duration)` to set a fallback
+for each signal without an OTLP timeout setting. A signal-specific timeout
+wins over the global OTLP timeout; either takes precedence over the fallback.
+An explicit `request_timeout` in `DeliveryConfig` overrides those settings.
+The fallback applies to HTTP and gRPC exporters. Both timeout values must be
+positive. When constructing `DeliveryConfig` with a struct literal, include
+`default_request_timeout` or use `..DeliveryConfig::default()`.
+
 Set `DeliveryConfig::max_request_bytes` to split large uncompressed OTLP/HTTP
 protobuf requests on the export worker. Each emitted request preserves resource
 and scope metadata. Individual records that exceed the cap are skipped and
