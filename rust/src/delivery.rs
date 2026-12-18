@@ -230,7 +230,7 @@ impl Flush {
         thread::Builder::new()
             .name("gotel-flush".into())
             .spawn(move || {
-                let _ = report.send(app.force_flush());
+                let _ = report.send(guarded_delivery("flush coordinator", || app.force_flush()));
             })?;
         Ok(Self { done })
     }
@@ -260,7 +260,7 @@ impl Shutdown {
         thread::Builder::new()
             .name("gotel-shutdown".into())
             .spawn(move || {
-                let _ = report.send(app.shutdown());
+                let _ = report.send(guarded_delivery("shutdown coordinator", || app.shutdown()));
             })?;
         Ok(Self { done })
     }
@@ -459,7 +459,10 @@ mod tests {
             assert!(app.force_flush().is_err());
             assert!(!NOTIFIED.load(Ordering::Acquire));
             assert!(CHAINED.swap(false, Ordering::AcqRel));
-            assert!(app.shutdown().is_err());
+            assert!(app.begin_flush().unwrap().wait_until_finished().is_err());
+            assert!(!NOTIFIED.load(Ordering::Acquire));
+            assert!(CHAINED.swap(false, Ordering::AcqRel));
+            assert!(app.begin_shutdown().unwrap().wait_until_finished().is_err());
             assert!(!NOTIFIED.load(Ordering::Acquire));
             assert!(CHAINED.swap(false, Ordering::AcqRel));
             assert!(std::thread::spawn(|| panic!("fixture")).join().is_err());
