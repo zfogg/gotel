@@ -160,6 +160,12 @@ or shutting down the meter provider. `stats()` reports accepted and dropped
 observations without waiting. Dropping the worker starts a best-effort drain
 without waiting; keep the process alive and explicitly finish for a confirmed
 drain. Span creation and ending remain governed by the configured SDK.
+`begin_finish()` closes admission immediately and starts the drain on a
+control thread. Its handle supports nonblocking polling and retryable timed
+waits; finish the drain before flushing the provider. An operation that unwinds
+also requests a coalesced failure flush after its queued metric is recorded,
+because the panic hook's earlier flush can run before the metric reaches the
+SDK. A full or closed queue can still drop that metric.
 
 Use `Shutdown::try_wait` to poll without blocking, or `Shutdown::wait` to wait
 for a bounded duration. A completed result is consumed; a timeout leaves the

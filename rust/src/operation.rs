@@ -9,7 +9,7 @@ use std::{
     io,
     sync::{
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
-        Arc, OnceLock,
+        mpsc, Arc, OnceLock,
     },
     thread::{self, Thread},
     time::{Duration, Instant},
@@ -153,6 +153,7 @@ pub struct OperationMetricBufferStats {
 struct MetricObservation {
     seconds: f64,
     labels: Box<[KeyValue]>,
+    flush_after: bool,
 }
 
 struct MetricQueue {
@@ -187,6 +188,7 @@ impl MetricQueue {
         let observation = MetricObservation {
             seconds,
             labels: labels.into_boxed_slice(),
+            flush_after: thread::panicking(),
         };
         if self.records.push(observation).is_err() {
             self.dropped.fetch_add(1, Ordering::Relaxed);
@@ -261,6 +263,39 @@ pub struct OperationMetricWorker {
     worker: Option<thread::JoinHandle<io::Result<()>>>,
 }
 
+/// Pending operation-metric drain running on a control thread.
+/// A timed-out wait leaves the same handle available for a later wait.
+pub struct OperationMetricDrain {
+    done: mpsc::Receiver<io::Result<OperationMetricBufferStats>>,
+}
+
+impl OperationMetricDrain {
+    /// Poll without blocking. A completed result is consumed once.
+    pub fn try_wait(&self) -> Option<io::Result<OperationMetricBufferStats>> {
+        match self.done.try_recv() {
+            Ok(result) => Some(result),
+            Err(mpsc::TryRecvError::Empty) => None,
+            Err(mpsc::TryRecvError::Disconnected) => Some(Err(io::Error::other(
+                "operation metric drain stopped without a result",
+            ))),
+        }
+    }
+
+    /// Wait up to `timeout`; a timeout does not cancel the drain.
+    pub fn wait(&self, timeout: Duration) -> io::Result<OperationMetricBufferStats> {
+        match self.done.recv_timeout(timeout) {
+            Ok(result) => result,
+            Err(mpsc::RecvTimeoutError::Timeout) => Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "operation metric drain timed out",
+            )),
+            Err(mpsc::RecvTimeoutError::Disconnected) => Err(io::Error::other(
+                "operation metric drain stopped without a result",
+            )),
+        }
+    }
+}
+
 impl OperationMetricWorker {
     /// Return current accepted and dropped counts without waiting for export.
     pub fn stats(&self) -> OperationMetricBufferStats {
@@ -276,6 +311,19 @@ impl OperationMetricWorker {
                 .map_err(|_| io::Error::other("operation metric worker panicked"))??;
         }
         Ok(self.queue.stats())
+    }
+
+    /// Start the final drain without waiting on the calling thread.
+    /// Wait for its result before flushing or stopping the meter provider.
+    pub fn begin_finish(self) -> io::Result<OperationMetricDrain> {
+        self.queue.stop();
+        let (sender, done) = mpsc::sync_channel(1);
+        thread::Builder::new()
+            .name("gotel-operation-metric-drain".into())
+            .spawn(move || {
+                let _ = sender.send(self.finish());
+            })?;
+        Ok(OperationMetricDrain { done })
     }
 }
 
@@ -363,6 +411,12 @@ impl OperationMetrics {
                     .is_err()
                     {
                         failed = true;
+                    }
+                    // The panic hook and Operation::drop may have requested
+                    // a flush before this observation reached the SDK. A
+                    // second coalesced request closes that ordering gap.
+                    if observation.flush_after {
+                        let _ = std::panic::catch_unwind(crate::delivery::notify_after_unwind);
                     }
                 };
                 loop {
@@ -603,6 +657,32 @@ mod tests {
     }
 
     #[test]
+    fn operation_unwind_marks_queued_metric_for_a_followup_flush() {
+        struct DuringUnwind(Arc<MetricQueue>);
+        impl Drop for DuringUnwind {
+            fn drop(&mut self) {
+                self.0.submit(1.0, vec![KeyValue::new("result", "error")]);
+            }
+        }
+        let queue = Arc::new(MetricQueue {
+            records: ArrayQueue::new(1),
+            tracker: OperationTracker::default(),
+            stopping: AtomicBool::new(false),
+            notified: AtomicBool::new(false),
+            worker: OnceLock::new(),
+            accepted: AtomicU64::new(0),
+            dropped: AtomicU64::new(0),
+            limits: OperationMetricBufferConfig::default(),
+        });
+        let producer = Arc::clone(&queue);
+        let _ = std::panic::catch_unwind(AssertUnwindSafe(move || {
+            let _during_unwind = DuringUnwind(producer);
+            panic!("fixture");
+        }));
+        assert!(queue.records.pop().unwrap().flush_after);
+    }
+
+    #[test]
     fn metric_buffer_rejects_zero_limits() {
         let provider = SdkMeterProvider::default();
         let meter = provider.meter("fixture");
@@ -611,6 +691,37 @@ mod tests {
             ..Default::default()
         };
         assert!(OperationMetrics::buffered(&meter, "count", "duration", limits).is_err());
+    }
+
+    #[test]
+    fn metric_drain_timeout_can_be_retried() {
+        let (sender, done) = mpsc::sync_channel(1);
+        let drain = OperationMetricDrain { done };
+        assert!(drain.try_wait().is_none());
+        assert_eq!(
+            drain.wait(Duration::ZERO).unwrap_err().kind(),
+            io::ErrorKind::TimedOut
+        );
+        let stats = OperationMetricBufferStats {
+            accepted: 2,
+            dropped: 1,
+        };
+        sender.send(Ok(stats)).unwrap();
+        assert_eq!(drain.wait(Duration::from_secs(1)).unwrap(), stats);
+    }
+
+    #[test]
+    fn asynchronous_metric_drain_closes_admission_before_returning() {
+        let provider = SdkMeterProvider::default();
+        let meter = provider.meter("fixture");
+        let (metrics, worker) =
+            OperationMetrics::buffered(&meter, "count", "duration", Default::default()).unwrap();
+        let queue = Arc::clone(metrics.buffered.as_ref().unwrap());
+        queue.submit(1.0, Vec::new());
+        let drain = worker.begin_finish().unwrap();
+        queue.submit(1.0, Vec::new());
+        assert_eq!(drain.wait(Duration::from_secs(1)).unwrap().accepted, 1);
+        assert_eq!(queue.stats().dropped, 1);
     }
 
     #[test]
