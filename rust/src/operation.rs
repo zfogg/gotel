@@ -46,6 +46,12 @@ impl OperationTracker {
         }
     }
 
+    /// Stop admitting operations without waiting for existing permits.
+    /// The owner can later call `close_and_wait` on a shutdown thread.
+    pub fn close(&self) {
+        self.0.state.fetch_or(TRACKER_CLOSED, Ordering::AcqRel);
+    }
+
     /// Stop admitting operations and wait for all existing permits to drop.
     ///
     /// Call this from a thread allowed to wait, not from an admitted operation.
@@ -53,7 +59,7 @@ impl OperationTracker {
     /// completion even though the final permit wakes only the first waiter.
     pub fn close_and_wait(&self) {
         let _ = self.0.waiter.set(thread::current());
-        self.0.state.fetch_or(TRACKER_CLOSED, Ordering::AcqRel);
+        self.close();
         while self.0.state.load(Ordering::Acquire) & TRACKER_COUNT != 0 {
             thread::park_timeout(Duration::from_millis(50));
         }
@@ -212,6 +218,18 @@ mod tests {
         drop(second);
         finished.recv_timeout(Duration::from_secs(1)).unwrap();
         worker.join().unwrap();
+        tracker.close_and_wait();
+    }
+
+    #[test]
+    fn close_stops_admission_without_waiting_for_permits() {
+        let tracker = OperationTracker::default();
+        let permit = tracker.try_acquire().unwrap();
+        tracker.close();
+        tracker.close();
+        assert!(tracker.try_acquire().is_none());
+        assert_eq!(tracker.0.state.load(Ordering::Acquire) & TRACKER_COUNT, 1);
+        drop(permit);
         tracker.close_and_wait();
     }
 

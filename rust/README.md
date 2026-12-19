@@ -136,7 +136,9 @@ Hosts with work that may still be finishing can share an `OperationTracker`
 across producers and start spans with `Application::tracked_operation`. It
 acquires a permit before creating the span; `None` means admission has closed.
 The permit is released after the operation finishes or unwinds. On a control
-thread, call `tracker.close_and_wait()` before the final provider drain. This
+thread, call `tracker.close_and_wait()` before the final provider drain. Call
+`tracker.close()` first if admission must close immediately on another thread;
+it does not wait for operations to finish. `close_and_wait()`
 closes admission and waits for admitted operations without making producer
 threads wait for the exporter. Do not call it from an operation that holds a
 permit, and keep the process alive until the drain finishes. It tracks only
