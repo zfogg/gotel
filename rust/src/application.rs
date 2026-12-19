@@ -4,7 +4,7 @@ use crate::{
     payload::{PayloadClient, PayloadCounters, Signal as PayloadSignal},
     DeliveryConfig, PayloadStats,
 };
-use crate::{Flush, Namer, NamingError, Operation, Shutdown};
+use crate::{Flush, Namer, NamingError, Operation, OperationTracker, Shutdown};
 #[cfg(feature = "sql")]
 use opentelemetry::metrics::MeterProvider;
 #[cfg(feature = "otlp-core")]
@@ -213,6 +213,19 @@ impl Application {
             .with_kind(kind)
             .start_with_context(&tracer, parent);
         Ok(Operation::new(parent.with_span(span), None, Vec::new()))
+    }
+
+    /// Start an admitted operation, or return `None` once the tracker closes.
+    /// Admission precedes span creation so a concurrent drain cannot miss it.
+    pub fn tracked_operation(
+        &self,
+        tracker: &OperationTracker,
+        parent: &Context,
+        name: &'static str,
+        kind: SpanKind,
+    ) -> Result<Option<Operation>, NamingError> {
+        let Some(permit) = tracker.try_acquire() else { return Ok(None) };
+        self.operation(parent, name, kind).map(|operation| Some(operation.with_permit(permit)))
     }
     #[cfg(feature = "sql")]
     /// Create a SQL tracer using these providers and a validated database namespace.

@@ -236,6 +236,21 @@ mod tests {
         assert_eq!(tracker.0.state.load(Ordering::Acquire) & TRACKER_COUNT, 0);
     }
 
+    #[test]
+    fn tracked_creation_releases_failed_admission_and_rejects_after_close() {
+        let tracker = OperationTracker::default();
+        let app = Application::with_providers(
+            "fixture", SdkTracerProvider::builder().build(), SdkMeterProvider::default(),
+            SdkLoggerProvider::builder().build(),
+        ).unwrap();
+        assert!(app.tracked_operation(&tracker, &Context::new(), "invalid name", SpanKind::Internal).is_err());
+        assert_eq!(tracker.0.state.load(Ordering::Acquire) & TRACKER_COUNT, 0);
+        let operation = app.tracked_operation(&tracker, &Context::new(), "work", SpanKind::Internal).unwrap().unwrap();
+        operation.finish(Outcome::Success, None);
+        tracker.close_and_wait();
+        assert!(app.tracked_operation(&tracker, &Context::new(), "work", SpanKind::Internal).unwrap().is_none());
+    }
+
     #[derive(Debug)]
     struct PanicOnEnd;
 
