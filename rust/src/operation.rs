@@ -216,6 +216,47 @@ mod tests {
     }
 
     #[test]
+    fn tracker_drains_permits_from_multiple_producers() {
+        let tracker = OperationTracker::default();
+        let (ready, received) = std::sync::mpsc::channel();
+        let mut producers = Vec::new();
+        let mut releases = Vec::new();
+        for _ in 0..4 {
+            let tracker = tracker.clone();
+            let ready = ready.clone();
+            let (release, wait) = std::sync::mpsc::channel::<()>();
+            releases.push(release);
+            producers.push(std::thread::spawn(move || {
+                let permit = tracker.try_acquire().unwrap();
+                ready.send(()).unwrap();
+                let _ = wait.recv();
+                drop(permit);
+            }));
+        }
+        drop(ready);
+        for _ in 0..4 {
+            received.recv_timeout(Duration::from_secs(1)).unwrap();
+        }
+        let (done, finished) = std::sync::mpsc::channel();
+        let closing = tracker.clone();
+        let worker = std::thread::spawn(move || {
+            closing.close_and_wait();
+            done.send(()).unwrap();
+        });
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while tracker.0.state.load(Ordering::Acquire) & TRACKER_CLOSED == 0 {
+            assert!(Instant::now() < deadline, "shutdown did not close admission");
+            std::thread::yield_now();
+        }
+        assert!(tracker.try_acquire().is_none());
+        assert!(finished.try_recv().is_err());
+        drop(releases);
+        for producer in producers { producer.join().unwrap(); }
+        finished.recv_timeout(Duration::from_secs(1)).unwrap();
+        worker.join().unwrap();
+    }
+
+    #[test]
     fn operation_releases_tracker_on_finish_and_unwind() {
         let tracker = OperationTracker::default();
         let app = Application::with_providers(

@@ -132,6 +132,16 @@ the process stays up; retain the handle to wait again. A successful or failed
 completion consumes its result. Abrupt process termination can lose in-memory
 telemetry.
 
+Hosts with work that may still be finishing can share an `OperationTracker`
+across producers and start spans with `Application::tracked_operation`. It
+acquires a permit before creating the span; `None` means admission has closed.
+The permit is released after the operation finishes or unwinds. On a control
+thread, call `tracker.close_and_wait()` before the final provider drain. This
+closes admission and waits for admitted operations without making producer
+threads wait for the exporter. Do not call it from an operation that holds a
+permit, and keep the process alive until the drain finishes. It tracks only
+operations created with that tracker; stop other telemetry producers separately.
+
 Use `Shutdown::try_wait` to poll without blocking, or `Shutdown::wait` to wait
 for a bounded duration. A completed result is consumed; a timeout leaves the
 same handle available for another wait.
