@@ -898,6 +898,57 @@ mod tests {
         }
     }
 
+    #[derive(Debug)]
+    struct StalledLogExporter {
+        started: mpsc::Sender<()>,
+        resume: Mutex<Option<Receiver<()>>>,
+    }
+
+    impl opentelemetry_sdk::logs::LogExporter for StalledLogExporter {
+        async fn export(&self, _: opentelemetry_sdk::logs::LogBatch<'_>) -> OTelSdkResult {
+            let resume = self.resume.lock().unwrap().take();
+            if let Some(resume) = resume {
+                self.started.send(()).unwrap();
+                resume.recv_timeout(Duration::from_secs(5))
+                    .map_err(|_| OTelSdkError::Timeout(Duration::from_secs(5)))?;
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_saturated_log_queue_does_not_wait_for_export() {
+        use opentelemetry::logs::{Logger, LoggerProvider};
+        use opentelemetry_sdk::logs::{BatchConfigBuilder, BatchLogProcessor};
+        let (started, started_rx) = mpsc::channel();
+        let (resume, resume_rx) = mpsc::channel();
+        let processor = BatchLogProcessor::builder(StalledLogExporter {
+            started, resume: Mutex::new(Some(resume_rx)),
+        }).with_batch_config(BatchConfigBuilder::default()
+            .with_max_queue_size(2)
+            .with_max_export_batch_size(1)
+            .with_scheduled_delay(Duration::from_secs(60))
+            .build()).build();
+        let app = Application::with_providers(
+            "log-saturation-test", SdkTracerProvider::builder().build(),
+            SdkMeterProvider::default(),
+            SdkLoggerProvider::builder().with_log_processor(processor).build(),
+        ).unwrap();
+        let logger = app.logger_provider().logger("test");
+        logger.emit(logger.create_log_record());
+        started_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+        let (produced, produced_rx) = mpsc::channel();
+        let producer = thread::spawn(move || {
+            for _ in 0..128 { logger.emit(logger.create_log_record()); }
+            produced.send(()).unwrap();
+        });
+        let completed = produced_rx.recv_timeout(Duration::from_secs(1)).is_ok();
+        resume.send(()).unwrap();
+        producer.join().unwrap();
+        app.begin_shutdown().unwrap().wait(Duration::from_secs(2)).unwrap();
+        assert!(completed, "log producer waited for the stalled exporter");
+    }
+
     #[test]
     fn a_saturated_export_queue_does_not_block_producers() {
         use opentelemetry::{
