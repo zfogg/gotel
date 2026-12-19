@@ -1,11 +1,16 @@
 use crate::Outcome;
+use crossbeam_queue::ArrayQueue;
 use opentelemetry::{
     metrics::{Counter, Histogram, Meter},
     trace::TraceContextExt,
-    Context, KeyValue,
+    Array, Context, KeyValue, Value,
 };
 use std::{
-    sync::{Arc, OnceLock, atomic::{AtomicUsize, Ordering}},
+    io,
+    sync::{
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+        Arc, OnceLock,
+    },
     thread::{self, Thread},
     time::{Duration, Instant},
 };
@@ -39,7 +44,12 @@ impl OperationTracker {
             if state & TRACKER_CLOSED != 0 || state & TRACKER_COUNT == TRACKER_COUNT {
                 return None;
             }
-            match self.0.state.compare_exchange_weak(state, state + 1, Ordering::AcqRel, Ordering::Acquire) {
+            match self.0.state.compare_exchange_weak(
+                state,
+                state + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
                 Ok(_) => return Some(OperationPermit(Arc::clone(&self.0))),
                 Err(current) => state = current,
             }
@@ -104,15 +114,287 @@ impl Drop for OperationPermit {
 pub struct OperationMetrics {
     pub(crate) duration: Histogram<f64>,
     pub(crate) count: Counter<u64>,
+    buffered: Option<Arc<MetricQueue>>,
+}
+
+/// Limits for a bounded, nonblocking operation metric queue.
+#[derive(Clone, Copy, Debug)]
+pub struct OperationMetricBufferConfig {
+    /// Maximum observations retained before newly submitted observations drop.
+    pub queue_records: usize,
+    /// Maximum attributes per observation, including the outcome attribute.
+    pub max_attributes: usize,
+    /// Maximum total logical attribute bytes per observation.
+    pub max_attribute_bytes: usize,
+    /// Longest idle time before the worker checks for pending observations.
+    pub interval: Duration,
+}
+
+impl Default for OperationMetricBufferConfig {
+    fn default() -> Self {
+        Self {
+            queue_records: 4096,
+            max_attributes: 16,
+            max_attribute_bytes: 4096,
+            interval: Duration::from_millis(100),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+/// Counters for accepted and dropped operation metric observations.
+pub struct OperationMetricBufferStats {
+    /// Observations admitted to the queue.
+    pub accepted: u64,
+    /// Observations rejected because the queue was full, closed or oversized.
+    pub dropped: u64,
+}
+
+struct MetricObservation {
+    seconds: f64,
+    labels: Box<[KeyValue]>,
+}
+
+struct MetricQueue {
+    records: ArrayQueue<MetricObservation>,
+    tracker: OperationTracker,
+    stopping: AtomicBool,
+    notified: AtomicBool,
+    worker: OnceLock<Thread>,
+    accepted: AtomicU64,
+    dropped: AtomicU64,
+    limits: OperationMetricBufferConfig,
+}
+
+impl MetricQueue {
+    fn wake(&self) {
+        if !self.notified.swap(true, Ordering::AcqRel) {
+            if let Some(worker) = self.worker.get() {
+                worker.unpark();
+            }
+        }
+    }
+
+    fn submit(&self, seconds: f64, labels: Vec<KeyValue>) {
+        let Some(_permit) = self.tracker.try_acquire() else {
+            self.dropped.fetch_add(1, Ordering::Relaxed);
+            return;
+        };
+        if !metric_labels_fit(&labels, self.limits) {
+            self.dropped.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        let observation = MetricObservation {
+            seconds,
+            labels: labels.into_boxed_slice(),
+        };
+        if self.records.push(observation).is_err() {
+            self.dropped.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        self.accepted.fetch_add(1, Ordering::Relaxed);
+        self.wake();
+    }
+
+    fn stop(&self) {
+        self.tracker.close();
+        self.stopping.store(true, Ordering::Release);
+        if let Some(worker) = self.worker.get() {
+            worker.unpark();
+        }
+    }
+
+    fn stats(&self) -> OperationMetricBufferStats {
+        OperationMetricBufferStats {
+            accepted: self.accepted.load(Ordering::Relaxed),
+            dropped: self.dropped.load(Ordering::Relaxed),
+        }
+    }
+}
+
+fn metric_labels_fit(labels: &[KeyValue], limits: OperationMetricBufferConfig) -> bool {
+    if labels.len() > limits.max_attributes {
+        return false;
+    }
+    let mut bytes = 0usize;
+    for label in labels {
+        let value_bytes = match &label.value {
+            Value::Bool(_) | Value::I64(_) | Value::F64(_) => 8,
+            Value::String(value) => value.as_str().len(),
+            Value::Array(Array::Bool(values)) => values.len(),
+            Value::Array(Array::I64(values)) => values.len().saturating_mul(8),
+            Value::Array(Array::F64(values)) => values.len().saturating_mul(8),
+            Value::Array(Array::String(values)) => {
+                let mut size = values
+                    .len()
+                    .saturating_mul(std::mem::size_of::<opentelemetry::StringValue>());
+                if size > limits.max_attribute_bytes {
+                    return false;
+                }
+                for value in values {
+                    size = size.saturating_add(value.as_str().len());
+                    if size > limits.max_attribute_bytes {
+                        return false;
+                    }
+                }
+                size
+            }
+            _ => return false,
+        };
+        bytes = bytes
+            .saturating_add(label.key.as_str().len())
+            .saturating_add(value_bytes);
+        if bytes > limits.max_attribute_bytes {
+            return false;
+        }
+    }
+    true
+}
+
+/// Owner of the dedicated metrics aggregation worker.
+///
+/// Stop producers, then call `finish` on a thread allowed to wait before
+/// flushing or shutting down the meter provider. Dropping the owner initiates
+/// a best-effort drain without waiting for it.
+pub struct OperationMetricWorker {
+    queue: Arc<MetricQueue>,
+    worker: Option<thread::JoinHandle<io::Result<()>>>,
+}
+
+impl OperationMetricWorker {
+    /// Return current accepted and dropped counts without waiting for export.
+    pub fn stats(&self) -> OperationMetricBufferStats {
+        self.queue.stats()
+    }
+
+    /// Close admission and wait for accepted observations to reach the SDK.
+    pub fn finish(mut self) -> io::Result<OperationMetricBufferStats> {
+        self.queue.stop();
+        if let Some(worker) = self.worker.take() {
+            worker
+                .join()
+                .map_err(|_| io::Error::other("operation metric worker panicked"))??;
+        }
+        Ok(self.queue.stats())
+    }
+}
+
+impl Drop for OperationMetricWorker {
+    fn drop(&mut self) {
+        self.queue.stop();
+    }
 }
 
 impl OperationMetrics {
+    pub(crate) fn from_instruments(count: Counter<u64>, duration: Histogram<f64>) -> Self {
+        Self {
+            count,
+            duration,
+            buffered: None,
+        }
+    }
+
     /// Create instruments once using stable names owned by the application.
     pub fn new(meter: &Meter, count: &'static str, duration: &'static str) -> Self {
-        Self {
-            count: meter.u64_counter(count).build(),
-            duration: meter.f64_histogram(duration).with_unit("s").build(),
+        Self::from_instruments(
+            meter.u64_counter(count).build(),
+            meter.f64_histogram(duration).with_unit("s").build(),
+        )
+    }
+
+    /// Create instruments backed by a bounded lock-free producer queue.
+    /// The worker must finish before the meter provider is flushed or stopped.
+    pub fn buffered(
+        meter: &Meter,
+        count: &'static str,
+        duration: &'static str,
+        limits: OperationMetricBufferConfig,
+    ) -> io::Result<(Self, OperationMetricWorker)> {
+        if limits.queue_records == 0
+            || limits.max_attributes == 0
+            || limits.max_attribute_bytes == 0
+            || limits.interval.is_zero()
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "operation metric buffer limits must be positive",
+            ));
         }
+        let slot_bytes = std::mem::size_of::<MetricObservation>()
+            .saturating_add(3 * std::mem::size_of::<usize>());
+        if limits.queue_records > (isize::MAX as usize) / slot_bytes {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "operation metric queue is too large",
+            ));
+        }
+        let mut metrics = Self::new(meter, count, duration);
+        let queue = Arc::new(MetricQueue {
+            records: ArrayQueue::new(limits.queue_records),
+            tracker: OperationTracker::default(),
+            stopping: AtomicBool::new(false),
+            notified: AtomicBool::new(false),
+            worker: OnceLock::new(),
+            accepted: AtomicU64::new(0),
+            dropped: AtomicU64::new(0),
+            limits,
+        });
+        let background = Arc::clone(&queue);
+        let counter = metrics.count.clone();
+        let histogram = metrics.duration.clone();
+        let worker = thread::Builder::new()
+            .name("gotel-operation-metrics".into())
+            .spawn(move || {
+                let _ = background.worker.set(thread::current());
+                let mut failed = false;
+                let mut deliver = |observation: MetricObservation| {
+                    // An instrument panic must not strand other accepted records
+                    // or replace an application panic on a producer thread.
+                    if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        histogram.record(observation.seconds, &observation.labels)
+                    }))
+                    .is_err()
+                    {
+                        failed = true;
+                    }
+                    if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        counter.add(1, &observation.labels)
+                    }))
+                    .is_err()
+                    {
+                        failed = true;
+                    }
+                };
+                loop {
+                    while let Some(observation) = background.records.pop() {
+                        deliver(observation);
+                    }
+                    if background.stopping.load(Ordering::Acquire) {
+                        background.tracker.close_and_wait();
+                        while let Some(observation) = background.records.pop() {
+                            deliver(observation);
+                        }
+                        break;
+                    }
+                    background.notified.store(false, Ordering::Release);
+                    if background.records.is_empty() {
+                        thread::park_timeout(background.limits.interval);
+                    }
+                }
+                if failed {
+                    Err(io::Error::other("operation metric instrument panicked"))
+                } else {
+                    Ok(())
+                }
+            })?;
+        metrics.buffered = Some(Arc::clone(&queue));
+        Ok((
+            metrics,
+            OperationMetricWorker {
+                queue,
+                worker: Some(worker),
+            },
+        ))
     }
 }
 
@@ -154,7 +436,10 @@ impl Operation {
     /// Acquire the permit before creating the span to avoid a shutdown race.
     /// Panics if the operation already has a permit.
     pub fn with_permit(mut self, permit: OperationPermit) -> Self {
-        assert!(self.permit.is_none(), "an operation may hold only one tracker permit");
+        assert!(
+            self.permit.is_none(),
+            "an operation may hold only one tracker permit"
+        );
         self.permit = Some(permit);
         self
     }
@@ -179,10 +464,13 @@ impl Operation {
         if let Some(metrics) = &self.metrics {
             self.labels
                 .push(KeyValue::new("operation.outcome", result.as_str()));
-            metrics
-                .duration
-                .record(self.started.elapsed().as_secs_f64(), &self.labels);
-            metrics.count.add(1, &self.labels);
+            let elapsed = self.started.elapsed().as_secs_f64();
+            if let Some(buffer) = &metrics.buffered {
+                buffer.submit(elapsed, std::mem::take(&mut self.labels));
+            } else {
+                metrics.duration.record(elapsed, &self.labels);
+                metrics.count.add(1, &self.labels);
+            }
         }
         self.context.span().end();
     }
@@ -195,7 +483,11 @@ impl Drop for Operation {
         // finished before calling providers, so a caught panic is not retried.
         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             self.complete(
-                if panicking { Outcome::Error } else { Outcome::Cancelled },
+                if panicking {
+                    Outcome::Error
+                } else {
+                    Outcome::Cancelled
+                },
                 panicking.then_some("panic"),
             );
         }));
@@ -209,7 +501,7 @@ impl Drop for Operation {
 mod tests {
     use super::*;
     use crate::Application;
-    use opentelemetry::trace::SpanKind;
+    use opentelemetry::{metrics::MeterProvider, trace::SpanKind};
     use opentelemetry_sdk::{
         error::OTelSdkResult,
         logs::SdkLoggerProvider,
@@ -217,6 +509,109 @@ mod tests {
         trace::{SdkTracerProvider, SpanData, SpanProcessor},
     };
     use std::{panic::AssertUnwindSafe, time::Duration};
+
+    #[test]
+    fn buffered_metrics_drain_concurrent_producers_before_provider_flush() {
+        use opentelemetry_sdk::metrics::{
+            data::{AggregatedMetrics, MetricData},
+            InMemoryMetricExporter, PeriodicReader,
+        };
+        let exporter = InMemoryMetricExporter::default();
+        let provider = SdkMeterProvider::builder()
+            .with_reader(PeriodicReader::builder(exporter.clone()).build())
+            .build();
+        let meter = provider.meter("fixture");
+        let limits = OperationMetricBufferConfig {
+            queue_records: 128,
+            ..Default::default()
+        };
+        let (metrics, worker) =
+            OperationMetrics::buffered(&meter, "fixture.count", "fixture.duration", limits)
+                .unwrap();
+        let mut producers = Vec::new();
+        for _ in 0..4 {
+            let producer_metrics = metrics.clone();
+            producers.push(thread::spawn(move || {
+                for _ in 0..16 {
+                    Operation::new(Context::new(), Some(producer_metrics.clone()), Vec::new())
+                        .finish(Outcome::Success, None);
+                }
+            }));
+        }
+        for producer in producers {
+            producer.join().unwrap();
+        }
+        let stats = worker.finish().unwrap();
+        assert_eq!(
+            stats,
+            OperationMetricBufferStats {
+                accepted: 64,
+                dropped: 0
+            }
+        );
+        provider.force_flush().unwrap();
+        let batches = exporter.get_finished_metrics().unwrap();
+        let total: u64 = batches
+            .iter()
+            .flat_map(|batch| batch.scope_metrics())
+            .flat_map(|scope| scope.metrics())
+            .filter(|metric| metric.name() == "fixture.count")
+            .filter_map(|metric| match metric.data() {
+                AggregatedMetrics::U64(MetricData::Sum(sum)) => {
+                    Some(sum.data_points().map(|point| point.value()).sum::<u64>())
+                }
+                _ => None,
+            })
+            .sum();
+        assert_eq!(total, 64);
+        metrics.buffered.as_ref().unwrap().submit(1.0, Vec::new());
+        assert_eq!(metrics.buffered.as_ref().unwrap().stats().dropped, 1);
+    }
+
+    #[test]
+    fn metric_queue_drops_full_closed_and_oversized_observations() {
+        let limits = OperationMetricBufferConfig {
+            queue_records: 1,
+            max_attributes: 1,
+            max_attribute_bytes: 4,
+            interval: Duration::from_millis(1),
+        };
+        let queue = MetricQueue {
+            records: ArrayQueue::new(1),
+            tracker: OperationTracker::default(),
+            stopping: AtomicBool::new(false),
+            notified: AtomicBool::new(false),
+            worker: OnceLock::new(),
+            accepted: AtomicU64::new(0),
+            dropped: AtomicU64::new(0),
+            limits,
+        };
+        queue.submit(1.0, vec![KeyValue::new("a", "b")]);
+        queue.submit(1.0, vec![KeyValue::new("a", "b")]);
+        queue.submit(1.0, vec![KeyValue::new("too-large", "b")]);
+        queue.stop();
+        queue.submit(1.0, Vec::new());
+        assert_eq!(
+            queue.stats(),
+            OperationMetricBufferStats {
+                accepted: 1,
+                dropped: 3
+            }
+        );
+        assert!(queue.records.pop().is_some());
+        assert!(queue.records.pop().is_none());
+    }
+
+    #[test]
+    fn metric_buffer_rejects_zero_limits() {
+        let provider = SdkMeterProvider::default();
+        let meter = provider.meter("fixture");
+        let limits = OperationMetricBufferConfig {
+            queue_records: 0,
+            ..Default::default()
+        };
+        assert!(OperationMetrics::buffered(&meter, "count", "duration", limits).is_err());
+    }
 
     #[test]
     fn tracker_closes_admission_and_waits_for_existing_work() {
@@ -231,7 +626,10 @@ mod tests {
         });
         let deadline = Instant::now() + Duration::from_secs(1);
         while tracker.0.state.load(Ordering::Acquire) & TRACKER_CLOSED == 0 {
-            assert!(Instant::now() < deadline, "shutdown did not close admission");
+            assert!(
+                Instant::now() < deadline,
+                "shutdown did not close admission"
+            );
             std::thread::yield_now();
         }
         assert!(tracker.try_acquire().is_none());
@@ -297,13 +695,18 @@ mod tests {
         });
         let deadline = Instant::now() + Duration::from_secs(1);
         while tracker.0.state.load(Ordering::Acquire) & TRACKER_CLOSED == 0 {
-            assert!(Instant::now() < deadline, "shutdown did not close admission");
+            assert!(
+                Instant::now() < deadline,
+                "shutdown did not close admission"
+            );
             std::thread::yield_now();
         }
         assert!(tracker.try_acquire().is_none());
         assert!(finished.try_recv().is_err());
         drop(releases);
-        for producer in producers { producer.join().unwrap(); }
+        for producer in producers {
+            producer.join().unwrap();
+        }
         finished.recv_timeout(Duration::from_secs(1)).unwrap();
         worker.join().unwrap();
     }
@@ -312,15 +715,22 @@ mod tests {
     fn operation_releases_tracker_on_finish_and_unwind() {
         let tracker = OperationTracker::default();
         let app = Application::with_providers(
-            "fixture", SdkTracerProvider::builder().build(), SdkMeterProvider::default(),
+            "fixture",
+            SdkTracerProvider::builder().build(),
+            SdkMeterProvider::default(),
             SdkLoggerProvider::builder().build(),
-        ).unwrap();
-        let operation = app.operation(&Context::new(), "work", SpanKind::Internal).unwrap()
+        )
+        .unwrap();
+        let operation = app
+            .operation(&Context::new(), "work", SpanKind::Internal)
+            .unwrap()
             .with_permit(tracker.try_acquire().unwrap());
         assert_eq!(tracker.0.state.load(Ordering::Acquire) & TRACKER_COUNT, 1);
         operation.finish(Outcome::Success, None);
         assert_eq!(tracker.0.state.load(Ordering::Acquire) & TRACKER_COUNT, 0);
-        let operation = app.operation(&Context::new(), "work", SpanKind::Internal).unwrap()
+        let operation = app
+            .operation(&Context::new(), "work", SpanKind::Internal)
+            .unwrap()
             .with_permit(tracker.try_acquire().unwrap());
         let _ = std::panic::catch_unwind(AssertUnwindSafe(|| {
             let _operation = operation;
@@ -333,15 +743,31 @@ mod tests {
     fn tracked_creation_releases_failed_admission_and_rejects_after_close() {
         let tracker = OperationTracker::default();
         let app = Application::with_providers(
-            "fixture", SdkTracerProvider::builder().build(), SdkMeterProvider::default(),
+            "fixture",
+            SdkTracerProvider::builder().build(),
+            SdkMeterProvider::default(),
             SdkLoggerProvider::builder().build(),
-        ).unwrap();
-        assert!(app.tracked_operation(&tracker, &Context::new(), "invalid name", SpanKind::Internal).is_err());
+        )
+        .unwrap();
+        assert!(app
+            .tracked_operation(
+                &tracker,
+                &Context::new(),
+                "invalid name",
+                SpanKind::Internal
+            )
+            .is_err());
         assert_eq!(tracker.0.state.load(Ordering::Acquire) & TRACKER_COUNT, 0);
-        let operation = app.tracked_operation(&tracker, &Context::new(), "work", SpanKind::Internal).unwrap().unwrap();
+        let operation = app
+            .tracked_operation(&tracker, &Context::new(), "work", SpanKind::Internal)
+            .unwrap()
+            .unwrap();
         operation.finish(Outcome::Success, None);
         tracker.close_and_wait();
-        assert!(app.tracked_operation(&tracker, &Context::new(), "work", SpanKind::Internal).unwrap().is_none());
+        assert!(app
+            .tracked_operation(&tracker, &Context::new(), "work", SpanKind::Internal)
+            .unwrap()
+            .is_none());
     }
 
     #[derive(Debug)]
@@ -387,11 +813,19 @@ mod tests {
 
     #[test]
     fn provider_panic_on_drop_does_not_replace_application_unwind() {
-        let tracer = SdkTracerProvider::builder().with_span_processor(PanicOnEnd).build();
+        let tracer = SdkTracerProvider::builder()
+            .with_span_processor(PanicOnEnd)
+            .build();
         let app = Application::with_providers(
-            "fixture", tracer, SdkMeterProvider::default(), SdkLoggerProvider::builder().build(),
-        ).unwrap();
-        let operation = app.operation(&Context::new(), "work", SpanKind::Internal).unwrap();
+            "fixture",
+            tracer,
+            SdkMeterProvider::default(),
+            SdkLoggerProvider::builder().build(),
+        )
+        .unwrap();
+        let operation = app
+            .operation(&Context::new(), "work", SpanKind::Internal)
+            .unwrap();
         let result = std::panic::catch_unwind(AssertUnwindSafe(|| {
             let _operation = operation;
             std::panic::panic_any("application fixture");

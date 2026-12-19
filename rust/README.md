@@ -146,6 +146,21 @@ threads wait for the exporter. Do not call it from an operation that holds a
 permit, and keep the process alive until the drain finishes. It tracks only
 operations created with that tracker; stop other telemetry producers separately.
 
+For high-volume operation counters and duration histograms,
+`OperationMetrics::buffered` creates a bounded lock-free producer queue and a
+dedicated aggregation worker. Attach the returned metrics with
+`Operation::with_metrics`. `OperationMetricBufferConfig` limits the number of
+queued observations, attributes per observation and logical attribute bytes;
+full, closed or oversized observations are dropped and counted. These limits do
+not bound allocator overhead or memory already owned by caller-provided values.
+The worker records the observations into the SDK; normal SDK batching still
+controls network export. Stop producers and wait for their `OperationTracker`,
+then call `OperationMetricWorker::finish` on a control thread before flushing
+or shutting down the meter provider. `stats()` reports accepted and dropped
+observations without waiting. Dropping the worker starts a best-effort drain
+without waiting; keep the process alive and explicitly finish for a confirmed
+drain. Span creation and ending remain governed by the configured SDK.
+
 Use `Shutdown::try_wait` to poll without blocking, or `Shutdown::wait` to wait
 for a bounded duration. A completed result is consumed; a timeout leaves the
 same handle available for another wait.

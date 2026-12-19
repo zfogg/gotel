@@ -36,6 +36,7 @@ db-sqlx-09 = ["sql", "dep:sqlx09", "dep:futures-core", "dep:pin-project-lite"]
 redis = ["dep:redis"]
 
 [dependencies]
+crossbeam-queue = "0.3.14"
 async-trait = { version = "0.1", optional = true }
 opentelemetry-http = { version = "0.33.1", optional = true }
 opentelemetry-proto = { version = "0.33.1", default-features = false, features = ["gen-tonic-messages", "trace", "metrics", "logs"], optional = true }

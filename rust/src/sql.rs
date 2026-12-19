@@ -178,10 +178,7 @@ impl SqlTracer {
             .start_with_context(&self.tracer, parent);
         Operation::new(
             parent.with_span(span),
-            Some(OperationMetrics {
-                duration: self.duration.clone(),
-                count: self.count.clone(),
-            }),
+            Some(OperationMetrics::from_instruments(self.count.clone(), self.duration.clone())),
             labels,
         )
     }

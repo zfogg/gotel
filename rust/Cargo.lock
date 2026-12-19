@@ -1148,6 +1148,7 @@ dependencies = [
  "async-trait",
  "axum",
  "clickhouse",
+ "crossbeam-queue",
  "duckdb",
  "futures",
  "futures-core",
