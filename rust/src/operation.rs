@@ -86,14 +86,15 @@ impl Operation {
 impl Drop for Operation {
     fn drop(&mut self) {
         let panicking = std::thread::panicking();
-        self.complete(
-            if panicking {
-                Outcome::Error
-            } else {
-                Outcome::Cancelled
-            },
-            panicking.then_some("panic"),
-        );
+        // A provider must not replace an application panic or trigger a
+        // second unwind from this destructor. Completion marks the operation
+        // finished before calling providers, so a caught panic is not retried.
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.complete(
+                if panicking { Outcome::Error } else { Outcome::Cancelled },
+                panicking.then_some("panic"),
+            );
+        }));
     }
 }
 
@@ -149,5 +150,20 @@ mod tests {
         // A second completion and Drop must not revisit the provider.
         operation.complete(Outcome::Cancelled, None);
         drop(operation);
+    }
+
+    #[test]
+    fn provider_panic_on_drop_does_not_replace_application_unwind() {
+        let tracer = SdkTracerProvider::builder().with_span_processor(PanicOnEnd).build();
+        let app = Application::with_providers(
+            "fixture", tracer, SdkMeterProvider::default(), SdkLoggerProvider::builder().build(),
+        ).unwrap();
+        let operation = app.operation(&Context::new(), "work", SpanKind::Internal).unwrap();
+        let result = std::panic::catch_unwind(AssertUnwindSafe(|| {
+            let _operation = operation;
+            std::panic::panic_any("application fixture");
+        }));
+        let panic = result.expect_err("application panic must propagate");
+        assert_eq!(panic.downcast_ref::<&str>(), Some(&"application fixture"));
     }
 }
