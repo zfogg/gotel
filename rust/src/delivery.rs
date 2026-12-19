@@ -938,15 +938,22 @@ mod tests {
         logger.emit(logger.create_log_record());
         started_rx.recv_timeout(Duration::from_secs(1)).unwrap();
         let (produced, produced_rx) = mpsc::channel();
-        let producer = thread::spawn(move || {
-            for _ in 0..128 { logger.emit(logger.create_log_record()); }
-            produced.send(()).unwrap();
-        });
-        let completed = produced_rx.recv_timeout(Duration::from_secs(1)).is_ok();
+        let producers: Vec<_> = (0..4).map(|_| {
+            let logger = logger.clone();
+            let produced = produced.clone();
+            thread::spawn(move || {
+                for _ in 0..64 { logger.emit(logger.create_log_record()); }
+                produced.send(()).unwrap();
+            })
+        }).collect();
+        let deadline = std::time::Instant::now() + Duration::from_secs(1);
+        let completed = (0..4).all(|_| produced_rx.recv_timeout(
+            deadline.saturating_duration_since(std::time::Instant::now())
+        ).is_ok());
         resume.send(()).unwrap();
-        producer.join().unwrap();
+        for producer in producers { producer.join().unwrap(); }
         app.begin_shutdown().unwrap().wait(Duration::from_secs(2)).unwrap();
-        assert!(completed, "log producer waited for the stalled exporter");
+        assert!(completed, "log producers waited for the stalled exporter");
     }
 
     #[test]
