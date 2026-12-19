@@ -150,7 +150,10 @@ call `signal.request()`. Its atomic flag coalesces requests and the worker check
 it within 50 ms. The signal does not keep the worker alive or confirm export.
 To reuse a signal after a restart, finish the old worker before attaching the
 signal to the replacement with `FlushWorker::with_signal`.
-After an unwinding task has ended its spans, request another flush if needed.
+When `install_panic_flush_hook` is installed, an `Operation` requests another
+flush after ending its span during unwinding. The hook's initial request can be
+handled before that span ends; the later request closes that gap. Independently
+managed spans still need a flush request after they end.
 During orderly shutdown, stop producers and call `finish()` on a thread allowed
 to wait before shutting down the providers. It drains queued requests and
 returns any flush error. Neither a panic hook nor a background flush can

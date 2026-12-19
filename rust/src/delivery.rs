@@ -3,13 +3,23 @@ use opentelemetry_sdk::error::{OTelSdkError, OTelSdkResult};
 use std::{
     cell::Cell,
     panic::{AssertUnwindSafe, catch_unwind},
-    sync::{Arc, atomic::{AtomicBool, Ordering}, mpsc::{self, Receiver, RecvTimeoutError, TryRecvError, TrySendError}},
+    sync::{Arc, OnceLock, atomic::{AtomicBool, Ordering}, mpsc::{self, Receiver, RecvTimeoutError, TryRecvError, TrySendError}},
     thread,
     time::Duration,
 };
 
 thread_local! {
     static FLUSHING: Cell<bool> = const { Cell::new(false) };
+}
+
+static PANIC_NOTIFICATION: OnceLock<fn()> = OnceLock::new();
+
+// The hook runs before unwinding. Operations request another coalesced flush
+// after ending their span so an early hook-triggered flush cannot miss it.
+pub(crate) fn notify_after_unwind() {
+    if !FLUSHING.with(Cell::get) {
+        if let Some(notify) = PANIC_NOTIFICATION.get() { notify(); }
+    }
 }
 
 pub(crate) fn guarded_delivery(
@@ -186,7 +196,10 @@ impl FlushWorker {
 /// Install during process startup to request a nonblocking flush for panics on
 /// any thread. The previous hook is retained and runs after the notification.
 /// Callers should install once and keep the notification valid for the process.
+/// The first notifier also receives requests after operation spans end during
+/// unwinding, even if the hook is subsequently installed again.
 pub fn install_panic_flush_hook(notify: fn()) {
+    let _ = PANIC_NOTIFICATION.set(notify);
     let previous = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         if !FLUSHING.with(Cell::get) {
@@ -484,15 +497,17 @@ mod tests {
 
     #[test]
     fn panic_hook_notifies_and_chains_previous_hook() {
-        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
         static NOTIFIED: AtomicBool = AtomicBool::new(false);
         static CHAINED: AtomicBool = AtomicBool::new(false);
+        static REQUESTS: AtomicUsize = AtomicUsize::new(0);
         if std::env::var_os("TEST_TELEMETRY_HOOK_CHILD").is_some() {
             std::panic::set_hook(Box::new(|_| {
                 CHAINED.store(true, Ordering::Release);
             }));
             install_panic_flush_hook(|| {
                 NOTIFIED.store(true, Ordering::Release);
+                REQUESTS.fetch_add(1, Ordering::AcqRel);
             });
             assert!(guarded_delivery("flush", || panic!("exporter fixture")).is_err());
             assert!(!NOTIFIED.load(Ordering::Acquire));
@@ -520,6 +535,15 @@ mod tests {
             assert!(std::thread::spawn(|| panic!("fixture")).join().is_err());
             assert!(NOTIFIED.load(Ordering::Acquire));
             assert!(CHAINED.load(Ordering::Acquire));
+            REQUESTS.store(0, Ordering::Release);
+            let app = Application::with_providers(
+                "unwind-test", SdkTracerProvider::builder().build(), SdkMeterProvider::default(),
+                SdkLoggerProvider::builder().build(),
+            ).unwrap();
+            let operation = app.operation(&opentelemetry::Context::new(), "work",
+                opentelemetry::trace::SpanKind::Internal).unwrap();
+            assert!(std::thread::spawn(move || { let _operation = operation; panic!("operation fixture") }).join().is_err());
+            assert_eq!(REQUESTS.load(Ordering::Acquire), 2);
             return;
         }
         let output = std::process::Command::new(std::env::current_exe().unwrap())

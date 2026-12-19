@@ -95,6 +95,9 @@ impl Drop for Operation {
                 panicking.then_some("panic"),
             );
         }));
+        if panicking {
+            let _ = std::panic::catch_unwind(crate::delivery::notify_after_unwind);
+        }
     }
 }
 
