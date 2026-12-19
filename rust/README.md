@@ -166,6 +166,10 @@ waits; finish the drain before flushing the provider. An operation that unwinds
 also requests a coalesced failure flush after its queued metric is recorded,
 because the panic hook's earlier flush can run before the metric reaches the
 SDK. A full or closed queue can still drop that metric.
+If recording span attributes or operation metrics panics, completion still
+attempts the remaining signals and span end. An explicit finish resumes the
+first provider panic after those attempts; during an existing unwind the
+application's original panic remains authoritative.
 
 Use `Shutdown::try_wait` to poll without blocking, or `Shutdown::wait` to wait
 for a bounded duration. A completed result is consumed; a timeout leaves the

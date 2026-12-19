@@ -463,6 +463,24 @@ pub struct Operation {
     finished: bool,
     permit: Option<OperationPermit>,
 }
+
+// A failure in one telemetry signal must not prevent the other signals from
+// being finalized. Preserve the first panic for explicit callers; during an
+// existing unwind, keep the application's original panic instead.
+fn complete_steps(apply: impl FnOnce(), observe: impl FnOnce(), end: impl FnOnce()) {
+    use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
+    let mut failure = catch_unwind(AssertUnwindSafe(apply)).err();
+    if let Err(error) = catch_unwind(AssertUnwindSafe(observe)) {
+        if failure.is_none() { failure = Some(error); }
+    }
+    if let Err(error) = catch_unwind(AssertUnwindSafe(end)) {
+        if failure.is_none() { failure = Some(error); }
+    }
+    if let Some(error) = failure {
+        if !thread::panicking() { resume_unwind(error); }
+    }
+}
+
 impl Operation {
     pub(crate) fn new(
         context: Context,
@@ -514,19 +532,23 @@ impl Operation {
         // panics, unwinding drops this operation and must not call the same
         // provider again while the thread is already panicking.
         self.finished = true;
-        result.apply(&self.context, error_type);
-        if let Some(metrics) = &self.metrics {
-            self.labels
-                .push(KeyValue::new("operation.outcome", result.as_str()));
-            let elapsed = self.started.elapsed().as_secs_f64();
-            if let Some(buffer) = &metrics.buffered {
-                buffer.submit(elapsed, std::mem::take(&mut self.labels));
-            } else {
-                metrics.duration.record(elapsed, &self.labels);
-                metrics.count.add(1, &self.labels);
-            }
-        }
-        self.context.span().end();
+        complete_steps(
+            || result.apply(&self.context, error_type),
+            || {
+                if let Some(metrics) = &self.metrics {
+                    self.labels
+                        .push(KeyValue::new("operation.outcome", result.as_str()));
+                    let elapsed = self.started.elapsed().as_secs_f64();
+                    if let Some(buffer) = &metrics.buffered {
+                        buffer.submit(elapsed, std::mem::take(&mut self.labels));
+                    } else {
+                        metrics.duration.record(elapsed, &self.labels);
+                        metrics.count.add(1, &self.labels);
+                    }
+                }
+            },
+            || self.context.span().end(),
+        );
     }
 }
 impl Drop for Operation {
@@ -909,6 +931,21 @@ mod tests {
 
     #[derive(Debug)]
     struct PanicOnEnd;
+
+    #[test]
+    fn telemetry_completion_attempts_all_signals_and_preserves_first_panic() {
+        use std::cell::RefCell;
+        let calls = RefCell::new(Vec::new());
+        let failure = std::panic::catch_unwind(AssertUnwindSafe(|| {
+            complete_steps(
+                || { calls.borrow_mut().push("span attributes"); panic!("first failure"); },
+                || { calls.borrow_mut().push("metrics"); panic!("second failure"); },
+                || calls.borrow_mut().push("span end"),
+            );
+        })).expect_err("the first provider panic must propagate");
+        assert_eq!(failure.downcast_ref::<&str>(), Some(&"first failure"));
+        assert_eq!(*calls.borrow(), ["span attributes", "metrics", "span end"]);
+    }
 
     impl SpanProcessor for PanicOnEnd {
         fn on_start(&self, _: &mut opentelemetry_sdk::trace::Span, _: &Context) {}
