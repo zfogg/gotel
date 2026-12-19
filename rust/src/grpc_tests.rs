@@ -326,6 +326,18 @@ fn all_grpc_transports_reject_an_unenforceable_byte_limit() {
 }
 
 #[test]
+fn explicit_http_json_rejects_protobuf_byte_splitting() {
+    let mut config = ApplicationConfig::new("json-byte-limit");
+    config.signals = OtlpSignals { traces: true, metrics: false, logs: false };
+    let result = Application::otlp_with_transports(
+        config,
+        DeliveryConfig { max_request_bytes: Some(4096), ..DeliveryConfig::default() },
+        OtlpTransports::uniform(OtlpTransport::HttpJson),
+    );
+    assert!(result.is_err());
+}
+
+#[test]
 fn routes_mixed_protocols_to_their_signal_endpoints() {
     use crate::otlp_tests::TestHttpCollector;
     use prost::Message;

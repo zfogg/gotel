@@ -23,6 +23,8 @@ use tokio::runtime::{Builder, Handle, Runtime};
 pub enum OtlpTransport {
     /// OTLP over HTTP with protobuf request bodies.
     HttpProtobuf,
+    /// OTLP over HTTP with JSON request bodies.
+    HttpJson,
     /// OTLP over gRPC.
     Grpc,
 }
@@ -68,8 +70,9 @@ impl Application {
 
     /// Build enabled signals with independent OTLP transports. Endpoint and
     /// header overrides still follow the SDK's per-signal environment rules.
-    /// The HTTP payload limit applies only to HTTP exporters. A byte limit
-    /// with only gRPC exporters is rejected because it cannot be enforced.
+    /// The payload byte limit applies only to HTTP/protobuf exporters. JSON
+    /// exporters reject a configured byte limit; a gRPC-only configuration
+    /// rejects it because the limit cannot be enforced.
     pub fn otlp_with_transports(
         config: ApplicationConfig,
         delivery: DeliveryConfig,
@@ -81,6 +84,7 @@ impl Application {
                 .enabled(&config, false)
                 .then(|| match requested[index] {
                     OtlpTransport::HttpProtobuf => Protocol::HttpBinary,
+                    OtlpTransport::HttpJson => Protocol::HttpJson,
                     OtlpTransport::Grpc => Protocol::Grpc,
                 })
         });
