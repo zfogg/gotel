@@ -4,7 +4,72 @@ use opentelemetry::{
     trace::TraceContextExt,
     Context, KeyValue,
 };
-use std::time::Instant;
+use std::{
+    sync::{Arc, OnceLock, atomic::{AtomicUsize, Ordering}},
+    thread::{self, Thread},
+    time::{Duration, Instant},
+};
+
+const TRACKER_CLOSED: usize = 1 << (usize::BITS - 1);
+const TRACKER_COUNT: usize = TRACKER_CLOSED - 1;
+
+#[derive(Default)]
+struct TrackerState {
+    state: AtomicUsize,
+    waiter: OnceLock<Thread>,
+}
+
+/// Admission gate for operations whose providers must be drained at shutdown.
+///
+/// Acquiring a permit and releasing it on a producer use atomics only. Close
+/// admission and wait on a control thread before flushing providers. An owner
+/// must keep the process alive while waiting; forcibly terminating a process
+/// cannot guarantee telemetry delivery.
+#[derive(Clone, Default)]
+pub struct OperationTracker(Arc<TrackerState>);
+
+/// An admitted operation. Dropping it releases its tracker slot.
+pub struct OperationPermit(Arc<TrackerState>);
+
+impl OperationTracker {
+    /// Admit work without waiting, or return `None` after shutdown begins.
+    pub fn try_acquire(&self) -> Option<OperationPermit> {
+        let mut state = self.0.state.load(Ordering::Acquire);
+        loop {
+            if state & TRACKER_CLOSED != 0 || state & TRACKER_COUNT == TRACKER_COUNT {
+                return None;
+            }
+            match self.0.state.compare_exchange_weak(state, state + 1, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => return Some(OperationPermit(Arc::clone(&self.0))),
+                Err(current) => state = current,
+            }
+        }
+    }
+
+    /// Stop admitting operations and wait for all existing permits to drop.
+    ///
+    /// Call this from a thread allowed to wait, not from an admitted operation.
+    /// Multiple callers may wait; a bounded poll ensures every waiter observes
+    /// completion even though the final permit wakes only the first waiter.
+    pub fn close_and_wait(&self) {
+        let _ = self.0.waiter.set(thread::current());
+        self.0.state.fetch_or(TRACKER_CLOSED, Ordering::AcqRel);
+        while self.0.state.load(Ordering::Acquire) & TRACKER_COUNT != 0 {
+            thread::park_timeout(Duration::from_millis(50));
+        }
+    }
+}
+
+impl Drop for OperationPermit {
+    fn drop(&mut self) {
+        let previous = self.0.state.fetch_sub(1, Ordering::AcqRel);
+        if previous == (TRACKER_CLOSED | 1) {
+            if let Some(waiter) = self.0.waiter.get() {
+                waiter.unpark();
+            }
+        }
+    }
+}
 
 /// Reusable instruments for operation counts and durations in seconds.
 #[derive(Clone)]
@@ -32,6 +97,7 @@ pub struct Operation {
     metrics: Option<OperationMetrics>,
     labels: Vec<KeyValue>,
     finished: bool,
+    permit: Option<OperationPermit>,
 }
 impl Operation {
     pub(crate) fn new(
@@ -45,6 +111,7 @@ impl Operation {
             metrics,
             labels,
             finished: false,
+            permit: None,
         }
     }
     /// Record completion using reusable instruments and low-cardinality labels.
@@ -52,6 +119,13 @@ impl Operation {
     pub fn with_metrics(mut self, metrics: &OperationMetrics, labels: Vec<KeyValue>) -> Self {
         self.metrics = Some(metrics.clone());
         self.labels = labels;
+        self
+    }
+
+    /// Hold a tracker permit until this operation completes or unwinds.
+    /// Acquire the permit before creating the span to avoid a shutdown race.
+    pub fn with_permit(mut self, permit: OperationPermit) -> Self {
+        self.permit = Some(permit);
         self
     }
 
@@ -113,6 +187,52 @@ mod tests {
         trace::{SdkTracerProvider, SpanData, SpanProcessor},
     };
     use std::{panic::AssertUnwindSafe, time::Duration};
+
+    #[test]
+    fn tracker_closes_admission_and_waits_for_existing_work() {
+        let tracker = OperationTracker::default();
+        let first = tracker.try_acquire().unwrap();
+        let second = tracker.try_acquire().unwrap();
+        let (done, finished) = std::sync::mpsc::channel();
+        let closing = tracker.clone();
+        let worker = std::thread::spawn(move || {
+            closing.close_and_wait();
+            done.send(()).unwrap();
+        });
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while tracker.0.state.load(Ordering::Acquire) & TRACKER_CLOSED == 0 {
+            assert!(Instant::now() < deadline, "shutdown did not close admission");
+            std::thread::yield_now();
+        }
+        assert!(tracker.try_acquire().is_none());
+        drop(first);
+        assert!(finished.try_recv().is_err());
+        drop(second);
+        finished.recv_timeout(Duration::from_secs(1)).unwrap();
+        worker.join().unwrap();
+        tracker.close_and_wait();
+    }
+
+    #[test]
+    fn operation_releases_tracker_on_finish_and_unwind() {
+        let tracker = OperationTracker::default();
+        let app = Application::with_providers(
+            "fixture", SdkTracerProvider::builder().build(), SdkMeterProvider::default(),
+            SdkLoggerProvider::builder().build(),
+        ).unwrap();
+        let operation = app.operation(&Context::new(), "work", SpanKind::Internal).unwrap()
+            .with_permit(tracker.try_acquire().unwrap());
+        assert_eq!(tracker.0.state.load(Ordering::Acquire) & TRACKER_COUNT, 1);
+        operation.finish(Outcome::Success, None);
+        assert_eq!(tracker.0.state.load(Ordering::Acquire) & TRACKER_COUNT, 0);
+        let operation = app.operation(&Context::new(), "work", SpanKind::Internal).unwrap()
+            .with_permit(tracker.try_acquire().unwrap());
+        let _ = std::panic::catch_unwind(AssertUnwindSafe(|| {
+            let _operation = operation;
+            panic!("fixture");
+        }));
+        assert_eq!(tracker.0.state.load(Ordering::Acquire) & TRACKER_COUNT, 0);
+    }
 
     #[derive(Debug)]
     struct PanicOnEnd;
