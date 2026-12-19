@@ -204,6 +204,18 @@ trait Reply: Message + Default {
 
 // Preserve a bounded diagnostic while summing every rejected count. OTLP
 // treats a zero count with a message as a warning, so retain that too.
+fn bounded_diagnostic(message: String) -> String {
+    const MAX_BYTES: usize = 1024;
+    if message.len() <= MAX_BYTES {
+        return message;
+    }
+    let mut end = MAX_BYTES;
+    while !message.is_char_boundary(end) {
+        end -= 1;
+    }
+    message[..end].to_owned()
+}
+
 macro_rules! combine_reply {
     ($response:ty, $partial:ty, $count:ident) => {
         impl Reply for $response {
@@ -218,11 +230,12 @@ macro_rules! combine_reply {
                 }
             }
             fn accumulate(&mut self, next: Self) {
-                if let Some(next) = next.partial_success {
+                if let Some(mut next) = next.partial_success {
                     if let Some(current) = &mut self.partial_success {
                         current.$count = current.$count.saturating_add(next.$count);
-                        if current.error_message.is_empty() { current.error_message = next.error_message; }
+                        if current.error_message.is_empty() { current.error_message = bounded_diagnostic(next.error_message); }
                     } else {
+                        next.error_message = bounded_diagnostic(next.error_message);
                         self.partial_success = Some(next);
                     }
                 }
@@ -614,6 +627,25 @@ mod tests {
         assert!(!traces.valid());
         assert!(!metrics.valid());
         assert!(ExportLogsServiceResponse::default().valid());
+    }
+
+    #[test]
+    fn combined_diagnostics_are_bounded_on_utf8_boundaries() {
+        let message = format!("{}é{}", "a".repeat(1023), "b".repeat(100));
+        for first_empty in [false, true] {
+            let mut reply = ExportLogsServiceResponse::default();
+            if first_empty {
+                reply.accumulate(ExportLogsServiceResponse { partial_success: Some(ExportLogsPartialSuccess {
+                    rejected_log_records: 1, error_message: String::new(),
+                }) });
+            }
+            reply.accumulate(ExportLogsServiceResponse { partial_success: Some(ExportLogsPartialSuccess {
+                rejected_log_records: 2, error_message: message.clone(),
+            }) });
+            let partial = reply.partial_success.unwrap();
+            assert_eq!(partial.error_message, "a".repeat(1023));
+            assert_eq!(partial.rejected_log_records, if first_empty { 3 } else { 2 });
+        }
     }
 
     #[test]
