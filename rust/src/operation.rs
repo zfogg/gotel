@@ -657,6 +657,32 @@ mod tests {
     }
 
     #[test]
+    fn metric_attribute_limits_cover_unicode_arrays_and_exact_boundaries() {
+        let mut limits = OperationMetricBufferConfig {
+            max_attributes: 2,
+            max_attribute_bytes: 4,
+            ..Default::default()
+        };
+        // Logical byte limits count UTF-8 bytes, not characters.
+        let unicode = [KeyValue::new("k", "éx")];
+        assert!(metric_labels_fit(&unicode, limits));
+        limits.max_attribute_bytes = 3;
+        assert!(!metric_labels_fit(&unicode, limits));
+
+        let values = [KeyValue::new("k", Value::Array(Array::I64(vec![1, 2])))];
+        limits.max_attribute_bytes = 17;
+        assert!(metric_labels_fit(&values, limits));
+        limits.max_attribute_bytes = 16;
+        assert!(!metric_labels_fit(&values, limits));
+
+        let labels = [KeyValue::new("a", ""), KeyValue::new("b", "")];
+        limits.max_attribute_bytes = 2;
+        assert!(metric_labels_fit(&labels, limits));
+        limits.max_attributes = 1;
+        assert!(!metric_labels_fit(&labels, limits));
+    }
+
+    #[test]
     fn operation_unwind_marks_queued_metric_for_a_followup_flush() {
         struct DuringUnwind(Arc<MetricQueue>);
         impl Drop for DuringUnwind {
