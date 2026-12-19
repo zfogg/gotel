@@ -902,10 +902,12 @@ mod tests {
     struct StalledLogExporter {
         started: mpsc::Sender<()>,
         resume: Mutex<Option<Receiver<()>>>,
+        exported: Arc<std::sync::atomic::AtomicUsize>,
     }
 
     impl opentelemetry_sdk::logs::LogExporter for StalledLogExporter {
-        async fn export(&self, _: opentelemetry_sdk::logs::LogBatch<'_>) -> OTelSdkResult {
+        async fn export(&self, batch: opentelemetry_sdk::logs::LogBatch<'_>) -> OTelSdkResult {
+            self.exported.fetch_add(batch.iter().count(), Ordering::Relaxed);
             let resume = self.resume.lock().unwrap().take();
             if let Some(resume) = resume {
                 self.started.send(()).unwrap();
@@ -922,8 +924,9 @@ mod tests {
         use opentelemetry_sdk::logs::{BatchConfigBuilder, BatchLogProcessor};
         let (started, started_rx) = mpsc::channel();
         let (resume, resume_rx) = mpsc::channel();
+        let exported = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let processor = BatchLogProcessor::builder(StalledLogExporter {
-            started, resume: Mutex::new(Some(resume_rx)),
+            started, resume: Mutex::new(Some(resume_rx)), exported: Arc::clone(&exported),
         }).with_batch_config(BatchConfigBuilder::default()
             .with_max_queue_size(2)
             .with_max_export_batch_size(1)
@@ -954,6 +957,8 @@ mod tests {
         for producer in producers { producer.join().unwrap(); }
         app.begin_shutdown().unwrap().wait(Duration::from_secs(2)).unwrap();
         assert!(completed, "log producers waited for the stalled exporter");
+        let count = exported.load(Ordering::Relaxed);
+        assert!(count > 0 && count < 257, "unexpected exported log count: {count}");
     }
 
     #[test]
