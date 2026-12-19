@@ -64,6 +64,28 @@ impl OperationTracker {
             thread::park_timeout(Duration::from_millis(50));
         }
     }
+
+    /// Close admission and wait at most `timeout` for admitted operations.
+    /// Returns `false` if work is still active. Admission remains closed after
+    /// a timeout, and callers may wait again before draining the providers.
+    /// Run this on a control thread, never from an admitted operation.
+    pub fn close_and_wait_timeout(&self, timeout: Duration) -> bool {
+        let started = Instant::now();
+        let _ = self.0.waiter.set(thread::current());
+        self.close();
+        loop {
+            if self.0.state.load(Ordering::Acquire) & TRACKER_COUNT == 0 {
+                return true;
+            }
+            let remaining = timeout.saturating_sub(started.elapsed());
+            if remaining.is_zero() {
+                return false;
+            }
+            // Another waiter may own the unpark token; bounded polling lets
+            // every concurrent waiter observe the final permit being dropped.
+            thread::park_timeout(remaining.min(Duration::from_millis(50)));
+        }
+    }
 }
 
 impl Drop for OperationPermit {
@@ -231,6 +253,18 @@ mod tests {
         assert_eq!(tracker.0.state.load(Ordering::Acquire) & TRACKER_COUNT, 1);
         drop(permit);
         tracker.close_and_wait();
+    }
+
+    #[test]
+    fn timed_close_can_be_retried_after_active_work_finishes() {
+        let tracker = OperationTracker::default();
+        let permit = tracker.try_acquire().unwrap();
+        assert!(!tracker.close_and_wait_timeout(Duration::ZERO));
+        assert!(tracker.try_acquire().is_none());
+        assert!(!tracker.close_and_wait_timeout(Duration::from_millis(1)));
+        drop(permit);
+        assert!(tracker.close_and_wait_timeout(Duration::ZERO));
+        assert!(tracker.close_and_wait_timeout(Duration::from_millis(1)));
     }
 
     #[test]
