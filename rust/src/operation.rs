@@ -124,7 +124,9 @@ impl Operation {
 
     /// Hold a tracker permit until this operation completes or unwinds.
     /// Acquire the permit before creating the span to avoid a shutdown race.
+    /// Panics if the operation already has a permit.
     pub fn with_permit(mut self, permit: OperationPermit) -> Self {
+        assert!(self.permit.is_none(), "an operation may hold only one tracker permit");
         self.permit = Some(permit);
         self
     }
