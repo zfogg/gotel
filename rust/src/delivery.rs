@@ -439,6 +439,35 @@ mod tests {
         assert!(observed.try_recv().is_err());
     }
 
+    #[test]
+    fn pending_failure_signal_is_drained_after_an_in_flight_flush() {
+        let (sender, receiver) = mpsc::sync_channel(1);
+        let pending = Arc::new(AtomicBool::new(false));
+        let worker_pending = Arc::clone(&pending);
+        let (started, observed) = mpsc::channel();
+        let (resume, resumed) = mpsc::channel();
+        let worker = thread::spawn(move || {
+            let mut calls = 0;
+            run_flush_worker(receiver, &worker_pending, || {
+                calls += 1;
+                started.send(calls).unwrap();
+                if calls == 1 {
+                    resumed.recv().unwrap();
+                }
+                Ok(())
+            })
+        });
+        sender.send(()).unwrap();
+        assert_eq!(observed.recv_timeout(Duration::from_secs(1)).unwrap(), 1);
+        pending.store(true, Ordering::Release);
+        drop(sender);
+        resume.send(()).unwrap();
+        worker.join().unwrap().unwrap();
+        assert_eq!(observed.try_recv().unwrap(), 2);
+        assert!(observed.try_recv().is_err());
+        assert!(!pending.load(Ordering::Acquire));
+    }
+
     #[derive(Debug)]
     struct PanicDelivery;
 
