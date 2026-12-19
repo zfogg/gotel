@@ -233,6 +233,10 @@ take precedence. If the collector listens on different ports for HTTP and gRPC,
 use `Runtime::start_with_transport_defaults` to select the fallback per signal
 after resolving its protocol. Use `gotel::process::Span` for unprefixed, explicitly
 parented operation spans with optional correlated error records.
+A successful process startup installs a panic hook that chains the previous
+hook and requests a nonblocking background flush for panics on any thread.
+Operations also request a flush after ending during unwinding. This is a
+best-effort drain; stop producers and shut down normally whenever possible.
 
 `gotel::propagation::TraceHeaders` carries W3C trace context across application
 boundaries. `gotel::metrics::WindowGauge` publishes a pending observation once.

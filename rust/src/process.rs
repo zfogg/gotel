@@ -145,6 +145,9 @@ impl Runtime {
             worker,
             urgent,
         });
+        // Install only after the exporter and registry are ready. The hook
+        // chains the application's previous hook and never waits for export.
+        install_process_panic_hook();
         Ok(Some(Self { active: true }))
     }
 
@@ -254,6 +257,35 @@ fn drain_with_timeout_by(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn process_panic_hook_notifies_without_losing_previous_hook() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        static CHAINED: AtomicBool = AtomicBool::new(false);
+        if std::env::var_os("TEST_PROCESS_PANIC_HOOK_CHILD").is_some() {
+            std::panic::set_hook(Box::new(|_| { CHAINED.store(true, Ordering::Release); }));
+            let (sender, receiver) = mpsc::sync_channel(1);
+            let urgent = Arc::new(AtomicBool::new(false));
+            let worker = std::thread::spawn(|| true);
+            *WINDOW_EXPORT.lock().unwrap() = Some(WindowExporter {
+                sender, worker, urgent: Arc::clone(&urgent),
+            });
+            install_process_panic_hook();
+            assert!(std::thread::spawn(|| panic!("worker fixture")).join().is_err());
+            assert!(CHAINED.load(Ordering::Acquire));
+            assert!(PANIC_FLUSH_PENDING.swap(false, Ordering::AcqRel));
+            assert!(urgent.load(Ordering::Acquire));
+            assert!(receiver.try_recv().is_ok());
+            let worker = WINDOW_EXPORT.lock().unwrap().take();
+            assert!(drain_windows(worker));
+            return;
+        }
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "process::tests::process_panic_hook_notifies_without_losing_previous_hook"])
+            .env("TEST_PROCESS_PANIC_HOOK_CHILD", "1")
+            .output().unwrap();
+        assert!(output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+    }
+
     #[test]
     fn shutdown_flushes_window_without_a_queued_notification() {
         let (sender, receiver) = std::sync::mpsc::sync_channel(1);
@@ -492,6 +524,10 @@ pub fn export_completed_windows() {
             let _ = worker.sender.try_send(());
         }
     }
+}
+
+fn install_process_panic_hook() {
+    crate::delivery::install_panic_flush_hook(request_panic_flush);
 }
 
 // A panic must never wait for the exporter or a contended registry lock. The
