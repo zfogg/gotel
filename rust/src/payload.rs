@@ -2,8 +2,9 @@ use async_trait::async_trait;
 use opentelemetry_http::{Bytes, HttpClient, HttpError, Request, Response};
 use opentelemetry_proto::tonic::{
     collector::{
-        logs::v1::ExportLogsServiceRequest, metrics::v1::ExportMetricsServiceRequest,
-        trace::v1::ExportTraceServiceRequest,
+        logs::v1::{ExportLogsPartialSuccess, ExportLogsServiceRequest, ExportLogsServiceResponse},
+        metrics::v1::{ExportMetricsPartialSuccess, ExportMetricsServiceRequest, ExportMetricsServiceResponse},
+        trace::v1::{ExportTracePartialSuccess, ExportTraceServiceRequest, ExportTraceServiceResponse},
     },
     logs::v1::{ResourceLogs, ScopeLogs},
     metrics::v1::{metric::Data, Metric, ResourceMetrics, ScopeMetrics},
@@ -22,8 +23,10 @@ pub struct PayloadStats {
     pub split_requests: u64,
     /// Individual records too big to send, including their resource and scope.
     pub oversized_records: u64,
-    /// Over-limit requests whose encoding could not be split.
+    /// Requests whose encoding cannot be handled under the configured limit.
     pub unsupported_requests: u64,
+    /// Successful split responses that were not valid OTLP protobuf replies.
+    pub invalid_responses: u64,
     /// Split requests that stopped after at least one part reached the collector.
     pub interrupted_requests: u64,
 }
@@ -33,6 +36,7 @@ pub(crate) struct PayloadCounters {
     split_requests: AtomicU64,
     oversized_records: AtomicU64,
     unsupported_requests: AtomicU64,
+    invalid_responses: AtomicU64,
     interrupted_requests: AtomicU64,
 }
 
@@ -42,6 +46,7 @@ impl PayloadCounters {
             split_requests: self.split_requests.load(Ordering::Relaxed),
             oversized_records: self.oversized_records.load(Ordering::Relaxed),
             unsupported_requests: self.unsupported_requests.load(Ordering::Relaxed),
+            invalid_responses: self.invalid_responses.load(Ordering::Relaxed),
             interrupted_requests: self.interrupted_requests.load(Ordering::Relaxed),
         }
     }
@@ -68,14 +73,22 @@ impl<C: HttpClient> HttpClient for PayloadClient<C> {
         let Some(max_bytes) = self.max_bytes else {
             return self.inner.send_bytes(request).await;
         };
+        // A compressed body can be smaller than the limit even when its
+        // uncompressed protobuf is too large. Reject it before the length
+        // fast path so the configured uncompressed limit cannot be bypassed.
+        if request.headers().get_all("content-encoding").iter()
+            .any(|encoding| !encoding.as_bytes().eq_ignore_ascii_case(b"identity")) {
+            self.counters.unsupported_requests.fetch_add(1, Ordering::Relaxed);
+            return Err("OTLP request byte limit requires uncompressed protobuf".into());
+        }
         if request.body().len() <= max_bytes {
             return self.inner.send_bytes(request).await;
         }
-        if request.headers().contains_key("content-encoding")
-            || request
+        if request
                 .headers()
-                .get("content-type")
-                .is_some_and(|header| header != "application/x-protobuf")
+                .get_all("content-type")
+                .iter()
+                .any(|header| header != "application/x-protobuf")
         {
             self.counters
                 .unsupported_requests
@@ -119,6 +132,9 @@ impl<C: HttpClient> PayloadClient<C> {
         request.headers_mut().remove("content-length");
         let mut pending = vec![original];
         let mut response = None;
+        let mut combined = T::Reply::default();
+        let mut invalid_reply = false;
+        let mut dropped = false;
         while let Some(mut batch) = pending.pop() {
             if batch.encoded_len() > max_bytes {
                 if let Some(tail) = batch.split_off() {
@@ -128,6 +144,8 @@ impl<C: HttpClient> PayloadClient<C> {
                     self.counters
                         .oversized_records
                         .fetch_add(1, Ordering::Relaxed);
+                    combined.add_oversized();
+                    dropped = true;
                 }
                 continue;
             }
@@ -136,12 +154,14 @@ impl<C: HttpClient> PayloadClient<C> {
             let sent = self.inner.send_bytes(part).await;
             match sent {
                 Ok(received) if received.status().is_success() => {
-                    if response
-                        .as_ref()
-                        .is_none_or(|r: &Response<Bytes>| r.body().is_empty())
-                    {
-                        response = Some(received);
+                    match T::Reply::decode(received.body().clone()) {
+                        Ok(reply) if reply.valid() => combined.accumulate(reply),
+                        _ => {
+                            self.counters.invalid_responses.fetch_add(1, Ordering::Relaxed);
+                            invalid_reply = true;
+                        }
                     }
+                    if response.is_none() { response = Some(received); }
                 }
                 _ if response.is_some() => {
                     // The SDK retries from the original encoded body. Once
@@ -155,11 +175,80 @@ impl<C: HttpClient> PayloadClient<C> {
                 failure => return failure,
             }
         }
-        response.ok_or_else(|| "every OTLP record exceeded the request body limit".into())
+        if invalid_reply {
+            // Parts may already have been accepted. Do not cause the SDK to
+            // retry the original batch and duplicate them; report a permanent
+            // export failure instead of disguising a malformed reply as 200.
+            return Ok(Response::builder().status(422).body(Bytes::new())?);
+        }
+        let mut response = match response {
+            Some(response) => response,
+            // Retrying an individually oversized record cannot make it fit.
+            // Return OTLP partial success so the SDK reports the rejection
+            // without resending an impossible payload indefinitely.
+            None if dropped => Response::builder().status(200)
+                .header("content-type", "application/x-protobuf").body(Bytes::new())?,
+            None => return Err("split OTLP request produced no records".into()),
+        };
+        *response.body_mut() = Bytes::from(combined.encode_to_vec());
+        response.headers_mut().remove("content-length");
+        Ok(response)
     }
 }
 
+trait Reply: Message + Default {
+    fn valid(&self) -> bool;
+    fn accumulate(&mut self, next: Self);
+    fn add_oversized(&mut self);
+}
+
+// Preserve a bounded diagnostic while summing every rejected count. OTLP
+// treats a zero count with a message as a warning, so retain that too.
+fn bounded_diagnostic(message: String) -> String {
+    const MAX_BYTES: usize = 1024;
+    if message.len() <= MAX_BYTES {
+        return message;
+    }
+    let mut end = MAX_BYTES;
+    while !message.is_char_boundary(end) {
+        end -= 1;
+    }
+    message[..end].to_owned()
+}
+
+macro_rules! combine_reply {
+    ($response:ty, $partial:ty, $count:ident) => {
+        impl Reply for $response {
+            fn valid(&self) -> bool {
+                self.partial_success.as_ref().is_none_or(|partial| partial.$count >= 0)
+            }
+            fn add_oversized(&mut self) {
+                let partial = self.partial_success.get_or_insert_with(<$partial>::default);
+                partial.$count = partial.$count.saturating_add(1);
+                if partial.error_message.is_empty() {
+                    partial.error_message = "record exceeded the OTLP request byte limit".into();
+                }
+            }
+            fn accumulate(&mut self, next: Self) {
+                if let Some(mut next) = next.partial_success {
+                    if let Some(current) = &mut self.partial_success {
+                        current.$count = current.$count.saturating_add(next.$count);
+                        if current.error_message.is_empty() { current.error_message = bounded_diagnostic(next.error_message); }
+                    } else {
+                        next.error_message = bounded_diagnostic(next.error_message);
+                        self.partial_success = Some(next);
+                    }
+                }
+            }
+        }
+    };
+}
+combine_reply!(ExportTraceServiceResponse, ExportTracePartialSuccess, rejected_spans);
+combine_reply!(ExportLogsServiceResponse, ExportLogsPartialSuccess, rejected_log_records);
+combine_reply!(ExportMetricsServiceResponse, ExportMetricsPartialSuccess, rejected_data_points);
+
 trait Split: Message + Default {
+    type Reply: Reply;
     fn split_off(&mut self) -> Option<Self>;
 }
 
@@ -170,9 +259,10 @@ fn second_half<T>(items: &mut Vec<T>) -> Option<Vec<T>> {
 // Divide at the resource or scope boundary when possible. When splitting within
 // a scope, repeat its metadata so collectors interpret each record identically.
 macro_rules! split_request {
-    ($request:ty, $resources:ident, $resource:ident, $scopes:ident,
+    ($request:ty, $reply:ty, $resources:ident, $resource:ident, $scopes:ident,
      $scope:ident, $records:ident, $split_record:expr) => {
         impl Split for $request {
+            type Reply = $reply;
             fn split_off(&mut self) -> Option<Self> {
                 if let Some(tail) = second_half(&mut self.$resources) {
                     return Some(Self { $resources: tail });
@@ -207,6 +297,7 @@ macro_rules! split_request {
 
 split_request!(
     ExportTraceServiceRequest,
+    ExportTraceServiceResponse,
     resource_spans,
     ResourceSpans,
     scope_spans,
@@ -216,6 +307,7 @@ split_request!(
 );
 split_request!(
     ExportLogsServiceRequest,
+    ExportLogsServiceResponse,
     resource_logs,
     ResourceLogs,
     scope_logs,
@@ -225,6 +317,7 @@ split_request!(
 );
 split_request!(
     ExportMetricsServiceRequest,
+    ExportMetricsServiceResponse,
     resource_metrics,
     ResourceMetrics,
     scope_metrics,
@@ -289,10 +382,10 @@ mod tests {
             } else {
                 200
             };
-            // A successful response body must not stop the splitter.
+            // An empty protobuf response represents full success.
             Ok(Response::builder()
                 .status(status)
-                .body(Bytes::from_static(b"ok"))?)
+                .body(Bytes::new())?)
         }
     }
 
@@ -405,23 +498,191 @@ mod tests {
     }
 
     #[test]
-    fn leaves_small_payloads_untouched_and_rejects_oversized_compressed_payloads() {
+    fn leaves_small_payloads_untouched_and_rejects_compressed_payloads() {
         let small = log_request(&[160]);
         let size = small.encoded_len();
         let client = client(size, None);
         let original = request(small);
         let result = futures::executor::block_on(client.send_bytes(original.clone())).unwrap();
         assert!(result.status().is_success());
+        let mut compressed_small = request(log_request(&[1]));
+        compressed_small.headers_mut().insert("content-encoding", "gzip".parse().unwrap());
+        assert!(futures::executor::block_on(client.send_bytes(compressed_small)).is_err());
+        let mut repeated = request(log_request(&[1]));
+        repeated.headers_mut().append("content-encoding", "identity".parse().unwrap());
+        repeated.headers_mut().append("content-encoding", "gzip".parse().unwrap());
+        assert!(futures::executor::block_on(client.send_bytes(repeated)).is_err());
         let mut large = request(log_request(&[size * 8]));
         large
             .headers_mut()
             .insert("content-encoding", "gzip".parse().unwrap());
         assert!(futures::executor::block_on(client.send_bytes(large)).is_err());
+        let mut mixed_type = request(log_request(&[size * 8]));
+        mixed_type.headers_mut().append("content-type", "application/json".parse().unwrap());
+        assert!(futures::executor::block_on(client.send_bytes(mixed_type)).is_err());
         assert_eq!(
             client.inner.requests.lock().unwrap()[0].body(),
             original.body()
         );
-        assert_eq!(client.counters.snapshot().unsupported_requests, 1);
+        assert_eq!(client.counters.snapshot().unsupported_requests, 4);
+    }
+
+    #[test]
+    fn reports_oversized_records_without_retrying_them() {
+        let source = log_request(&[4096]);
+        let client = client(128, None);
+        let response = futures::executor::block_on(client.send_bytes(request(source))).unwrap();
+        assert_eq!(response.status(), 200);
+        let body = ExportLogsServiceResponse::decode(response.body().clone()).unwrap();
+        let partial = body.partial_success.unwrap();
+        assert_eq!(partial.rejected_log_records, 1);
+        assert!(partial.error_message.contains("byte limit"));
+        assert_eq!(client.counters.snapshot().oversized_records, 1);
+        assert!(client.inner.requests.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn malformed_successful_split_reply_is_reported_without_retry() {
+        #[derive(Debug, Default)]
+        struct MalformedClient(std::sync::atomic::AtomicU64);
+        #[async_trait]
+        impl HttpClient for MalformedClient {
+            async fn send_bytes(&self, _: Request<Bytes>) -> Result<Response<Bytes>, HttpError> {
+                self.0.fetch_add(1, Ordering::Relaxed);
+                Ok(Response::builder().status(200).body(Bytes::from_static(b"not protobuf"))?)
+            }
+        }
+        let client = PayloadClient {
+            inner: MalformedClient::default(), signal: Signal::Logs,
+            max_bytes: Some(log_request(&[160]).encoded_len()),
+            counters: Arc::new(PayloadCounters::default()),
+        };
+        let response = futures::executor::block_on(client.send_bytes(request(log_request(&[160, 160])))).unwrap();
+        assert_eq!(response.status(), 422);
+        assert_eq!(client.inner.0.load(Ordering::Relaxed), 2);
+        assert_eq!(client.counters.snapshot().invalid_responses, 2);
+    }
+
+    #[test]
+    fn negative_split_rejection_cannot_cancel_valid_rejections() {
+        #[derive(Debug, Default)]
+        struct InvalidCountClient(std::sync::atomic::AtomicU64);
+        #[async_trait]
+        impl HttpClient for InvalidCountClient {
+            async fn send_bytes(&self, _: Request<Bytes>) -> Result<Response<Bytes>, HttpError> {
+                let index = self.0.fetch_add(1, Ordering::Relaxed);
+                let body = ExportLogsServiceResponse { partial_success: Some(ExportLogsPartialSuccess {
+                    rejected_log_records: if index == 0 { 1 } else { -1 }, error_message: String::new(),
+                }) }.encode_to_vec();
+                Ok(Response::builder().status(200).body(body.into())?)
+            }
+        }
+        let client = PayloadClient { inner: InvalidCountClient::default(), signal: Signal::Logs,
+            max_bytes: Some(log_request(&[160]).encoded_len()), counters: Arc::new(PayloadCounters::default()) };
+        let response = futures::executor::block_on(client.send_bytes(request(log_request(&[160, 160])))).unwrap();
+        assert_eq!(response.status(), 422);
+        assert_eq!(client.counters.snapshot().invalid_responses, 1);
+        assert_eq!(client.inner.0.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn split_transport_combines_collector_partial_successes() {
+        #[derive(Debug, Default)]
+        struct PartialClient(std::sync::atomic::AtomicU64);
+        #[async_trait]
+        impl HttpClient for PartialClient {
+            async fn send_bytes(&self, _: Request<Bytes>) -> Result<Response<Bytes>, HttpError> {
+                let index = self.0.fetch_add(1, Ordering::Relaxed) + 1;
+                let body = ExportLogsServiceResponse { partial_success: Some(ExportLogsPartialSuccess {
+                    rejected_log_records: index as i64, error_message: format!("part {index}"),
+                }) }.encode_to_vec();
+                Ok(Response::builder().status(200).header("content-length", body.len()).body(body.into())?)
+            }
+        }
+        let client = PayloadClient {
+            inner: PartialClient::default(), signal: Signal::Logs,
+            max_bytes: Some(log_request(&[160]).encoded_len()),
+            counters: Arc::new(PayloadCounters::default()),
+        };
+        let response = futures::executor::block_on(client.send_bytes(request(log_request(&[160, 160])))).unwrap();
+        assert!(response.headers().get("content-length").is_none());
+        let partial = ExportLogsServiceResponse::decode(response.body().clone()).unwrap().partial_success.unwrap();
+        assert_eq!(partial.rejected_log_records, 3);
+        assert_eq!(partial.error_message, "part 1");
+        assert_eq!(client.inner.0.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn negative_rejection_counts_are_invalid_for_all_signals() {
+        let logs = ExportLogsServiceResponse { partial_success: Some(ExportLogsPartialSuccess {
+            rejected_log_records: -1, error_message: String::new(),
+        }) };
+        let traces = ExportTraceServiceResponse { partial_success: Some(ExportTracePartialSuccess {
+            rejected_spans: -1, error_message: String::new(),
+        }) };
+        let metrics = ExportMetricsServiceResponse { partial_success: Some(ExportMetricsPartialSuccess {
+            rejected_data_points: -1, error_message: String::new(),
+        }) };
+        assert!(!logs.valid());
+        assert!(!traces.valid());
+        assert!(!metrics.valid());
+        assert!(ExportLogsServiceResponse::default().valid());
+    }
+
+    #[test]
+    fn combined_diagnostics_are_bounded_on_utf8_boundaries() {
+        let message = format!("{}é{}", "a".repeat(1023), "b".repeat(100));
+        for first_empty in [false, true] {
+            let mut reply = ExportLogsServiceResponse::default();
+            if first_empty {
+                reply.accumulate(ExportLogsServiceResponse { partial_success: Some(ExportLogsPartialSuccess {
+                    rejected_log_records: 1, error_message: String::new(),
+                }) });
+            }
+            reply.accumulate(ExportLogsServiceResponse { partial_success: Some(ExportLogsPartialSuccess {
+                rejected_log_records: 2, error_message: message.clone(),
+            }) });
+            let partial = reply.partial_success.unwrap();
+            assert_eq!(partial.error_message, "a".repeat(1023));
+            assert_eq!(partial.rejected_log_records, if first_empty { 3 } else { 2 });
+        }
+    }
+
+    #[test]
+    fn combines_rejections_and_warnings_from_every_split_response() {
+        use opentelemetry_proto::tonic::collector::{
+            logs::v1::ExportLogsPartialSuccess,
+            metrics::v1::ExportMetricsPartialSuccess,
+            trace::v1::ExportTracePartialSuccess,
+        };
+        let mut logs = ExportLogsServiceResponse::default();
+        logs.accumulate(ExportLogsServiceResponse { partial_success: Some(ExportLogsPartialSuccess {
+            rejected_log_records: 2, error_message: "first".into(),
+        }) });
+        logs.accumulate(ExportLogsServiceResponse { partial_success: Some(ExportLogsPartialSuccess {
+            rejected_log_records: 3, error_message: "second".into(),
+        }) });
+        let logs = ExportLogsServiceResponse::decode(logs.encode_to_vec().as_slice()).unwrap();
+        let partial = logs.partial_success.unwrap();
+        assert_eq!(partial.rejected_log_records, 5);
+        assert_eq!(partial.error_message, "first");
+
+        let mut traces = ExportTraceServiceResponse::default();
+        traces.accumulate(ExportTraceServiceResponse { partial_success: Some(ExportTracePartialSuccess {
+            rejected_spans: 0, error_message: "warning".into(),
+        }) });
+        assert_eq!(traces.partial_success.unwrap().error_message, "warning");
+
+        let mut metrics = ExportMetricsServiceResponse::default();
+        metrics.accumulate(ExportMetricsServiceResponse { partial_success: Some(ExportMetricsPartialSuccess {
+            rejected_data_points: i64::MAX, error_message: String::new(),
+        }) });
+        metrics.accumulate(ExportMetricsServiceResponse { partial_success: Some(ExportMetricsPartialSuccess {
+            rejected_data_points: 1, error_message: "full".into(),
+        }) });
+        let partial = metrics.partial_success.unwrap();
+        assert_eq!(partial.rejected_data_points, i64::MAX);
+        assert_eq!(partial.error_message, "full");
     }
 
     #[test]

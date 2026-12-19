@@ -4,7 +4,7 @@ use crate::{
     payload::{PayloadClient, PayloadCounters, Signal as PayloadSignal},
     DeliveryConfig, PayloadStats,
 };
-use crate::{Namer, NamingError, Operation, Shutdown};
+use crate::{Flush, Namer, NamingError, Operation, OperationTracker, Shutdown};
 #[cfg(feature = "sql")]
 use opentelemetry::metrics::MeterProvider;
 #[cfg(feature = "otlp-core")]
@@ -27,6 +27,135 @@ use opentelemetry_sdk::{
 };
 #[cfg(feature = "otlp-core")]
 use std::sync::Arc;
+
+#[cfg(feature = "otlp-core")]
+#[derive(Clone, Debug)]
+struct CriticalSampler {
+    names: Vec<String>,
+    delegate: Box<dyn opentelemetry_sdk::trace::ShouldSample>,
+}
+
+#[cfg(feature = "otlp-core")]
+impl opentelemetry_sdk::trace::ShouldSample for CriticalSampler {
+    fn should_sample(
+        &self,
+        parent: Option<&Context>,
+        trace_id: opentelemetry::trace::TraceId,
+        name: &str,
+        kind: &SpanKind,
+        attributes: &[KeyValue],
+        links: &[opentelemetry::trace::Link],
+    ) -> opentelemetry_sdk::trace::SamplingResult {
+        let retained = attributes.iter().any(|attribute| {
+            attribute.key.as_str() == "gotel.observation.retained"
+                && matches!(&attribute.value, opentelemetry::Value::Bool(true))
+        });
+        if retained || self.names.iter().any(|part| name.contains(part)) {
+            opentelemetry_sdk::trace::ShouldSample::should_sample(
+                &Sampler::AlwaysOn,
+                parent,
+                trace_id,
+                name,
+                kind,
+                attributes,
+                links,
+            )
+        } else {
+            self.delegate
+                .should_sample(parent, trace_id, name, kind, attributes, links)
+        }
+    }
+}
+
+#[cfg(all(test, feature = "otlp-core"))]
+mod sampling_tests {
+    use super::*;
+    use opentelemetry_sdk::trace::{SamplingDecision, ShouldSample};
+
+    #[test]
+    fn configured_sampler_applies_with_critical_names() {
+        use opentelemetry_sdk::trace::InMemorySpanExporter;
+        let exporter = InMemorySpanExporter::default();
+        let application = Application::with_otlp_exporters(
+            Namer::new("fixture").unwrap(),
+            Resource::builder_empty().build(),
+            DeliveryConfig::default(),
+            None,
+            vec!["critical".into()],
+            Some(Sampler::AlwaysOff),
+            (
+                Some(exporter.clone()),
+                None::<opentelemetry_otlp::MetricExporter>,
+                None::<opentelemetry_otlp::LogExporter>,
+            ),
+        );
+        for name in ["normal", "critical"] {
+            application
+                .operation(&Context::new(), name, SpanKind::Internal)
+                .unwrap()
+                .finish(crate::Outcome::Success, None);
+        }
+        application.force_flush().unwrap();
+        let spans = exporter.get_finished_spans().unwrap();
+        assert_eq!(spans.len(), 1);
+        assert!(spans[0].name.contains("critical"));
+        application.shutdown().unwrap();
+    }
+
+    #[test]
+    fn critical_names_override_delegate_and_other_names_keep_it() {
+        let sampler = CriticalSampler {
+            names: vec!["tradingkernel.".into()],
+            delegate: Box::new(Sampler::AlwaysOff),
+        };
+        let sample = |name| {
+            sampler
+                .should_sample(None, 1u128.into(), name, &SpanKind::Internal, &[], &[])
+                .decision
+        };
+        assert_eq!(
+            sample("stonkpile.tradingkernel.native"),
+            SamplingDecision::RecordAndSample
+        );
+        assert_eq!(sample("stonkpile.other"), SamplingDecision::Drop);
+        let retained = [KeyValue::new("gotel.observation.retained", true)];
+        assert_eq!(
+            sampler
+                .should_sample(
+                    None,
+                    1u128.into(),
+                    "stonkpile.other",
+                    &SpanKind::Internal,
+                    &retained,
+                    &[]
+                )
+                .decision,
+            SamplingDecision::RecordAndSample
+        );
+    }
+
+    #[test]
+    fn critical_span_keeps_unsampled_remote_trace_state() {
+        let sampler = CriticalSampler {
+            names: vec!["tradingkernel.".into()],
+            delegate: Box::new(Sampler::AlwaysOff),
+        };
+        let parent = crate::extract_trace_context(
+            Some("00-112233445566778899aabbccddeeff01-1122334455667788-00"),
+            Some("vendor=opaque"),
+        );
+        let result = sampler.should_sample(
+            Some(&parent),
+            1u128.into(),
+            "tradingkernel.native",
+            &SpanKind::Internal,
+            &[],
+            &[],
+        );
+        assert_eq!(result.decision, SamplingDecision::RecordAndSample);
+        assert_eq!(result.trace_state.header(), "vendor=opaque");
+    }
+}
 
 /// Owned SDK providers. Cloning provider handles is safe; shutdown is explicit.
 /// Construction never replaces OpenTelemetry's global providers or propagator.
@@ -85,6 +214,19 @@ impl Application {
             .start_with_context(&tracer, parent);
         Ok(Operation::new(parent.with_span(span), None, Vec::new()))
     }
+
+    /// Start an admitted operation, or return `None` once the tracker closes.
+    /// Admission precedes span creation so a concurrent drain cannot miss it.
+    pub fn tracked_operation(
+        &self,
+        tracker: &OperationTracker,
+        parent: &Context,
+        name: &'static str,
+        kind: SpanKind,
+    ) -> Result<Option<Operation>, NamingError> {
+        let Some(permit) = tracker.try_acquire() else { return Ok(None) };
+        self.operation(parent, name, kind).map(|operation| Some(operation.with_permit(permit)))
+    }
     #[cfg(feature = "sql")]
     /// Create a SQL tracer using these providers and a validated database namespace.
     pub fn database(
@@ -116,20 +258,70 @@ impl Application {
             namespace.into(),
         ))
     }
-    /// Flush all owned signals, even if one signal fails. No global state is changed.
+    /// Flush all owned signals concurrently, even if one signal fails or stalls.
+    /// This method waits for all flushes. No global state is changed.
     pub fn force_flush(&self) -> opentelemetry_sdk::error::OTelSdkResult {
-        let traces = self.tracer.force_flush();
-        let metrics = self.meter.force_flush();
-        let logs = self.logger.force_flush();
-        traces.and(metrics).and(logs)
+        std::thread::scope(|scope| {
+            let traces = scope.spawn(|| {
+                crate::delivery::guarded_delivery("traces flush", || self.tracer.force_flush())
+            });
+            let metrics = scope.spawn(|| {
+                crate::delivery::guarded_delivery("metrics flush", || self.meter.force_flush())
+            });
+            let logs = scope.spawn(|| {
+                crate::delivery::guarded_delivery("logs flush", || self.logger.force_flush())
+            });
+            let join = |result: std::thread::Result<opentelemetry_sdk::error::OTelSdkResult>,
+                        signal: &str| {
+                result.unwrap_or_else(|_| {
+                    Err(opentelemetry_sdk::error::OTelSdkError::InternalFailure(
+                        format!("{signal} flush panicked"),
+                    ))
+                })
+            };
+            let traces = join(traces.join(), "traces");
+            let metrics = join(metrics.join(), "metrics");
+            let logs = join(logs.join(), "logs");
+            traces.and(metrics).and(logs)
+        })
+    }
+
+    /// Start a flush on a coordinator thread without stopping the providers.
+    /// Keep the returned handle to wait or retry after a timeout. Producers may
+    /// continue, but records created after the flush starts are not guaranteed
+    /// to be included. Stop producers before final shutdown.
+    pub fn begin_flush(&self) -> std::io::Result<Flush> {
+        Flush::start(self.background_copy())
+    }
+
+    pub(crate) fn background_copy(&self) -> Self {
+        Self {
+            tracer: self.tracer.clone(),
+            meter: self.meter.clone(),
+            logger: self.logger.clone(),
+            names: self.names.clone(),
+            #[cfg(feature = "otlp-core")]
+            payload: self.payload.clone(),
+        }
     }
     /// Shut down all owned signals concurrently so a slow exporter cannot delay
     /// the other signals' final export. Stop application work before calling.
     pub fn shutdown(&self) -> opentelemetry_sdk::error::OTelSdkResult {
         std::thread::scope(|scope| {
-            let metrics = scope.spawn(|| self.meter.shutdown());
-            let logs = scope.spawn(|| self.logger.shutdown());
-            let traces = self.tracer.shutdown();
+            let traces = scope.spawn(|| {
+                crate::delivery::guarded_delivery("traces shutdown", || self.tracer.shutdown())
+            });
+            let metrics = scope.spawn(|| {
+                crate::delivery::guarded_delivery("metrics shutdown", || self.meter.shutdown())
+            });
+            let logs = scope.spawn(|| {
+                crate::delivery::guarded_delivery("logs shutdown", || self.logger.shutdown())
+            });
+            let traces = traces.join().unwrap_or_else(|_| {
+                Err(opentelemetry_sdk::error::OTelSdkError::InternalFailure(
+                    "traces shutdown panicked".into(),
+                ))
+            });
             let metrics = metrics.join().unwrap_or_else(|_| {
                 Err(opentelemetry_sdk::error::OTelSdkError::InternalFailure(
                     "metrics shutdown panicked".into(),
@@ -192,6 +384,12 @@ pub struct ApplicationConfig {
     pub bypass_proxy: bool,
     /// Signals enabled by the host. All three are enabled by default.
     pub signals: OtlpSignals,
+    /// Span-name fragments that are always sampled; other spans use the SDK's
+    /// environment-configured sampler. Empty fragments are ignored.
+    pub critical_span_names: Vec<String>,
+    /// Optional resolved SDK sampler. When absent, standard OTEL environment
+    /// configuration determines the sampler as before.
+    pub sampler: Option<opentelemetry_sdk::trace::Sampler>,
 }
 #[cfg(feature = "otlp-core")]
 impl ApplicationConfig {
@@ -204,6 +402,8 @@ impl ApplicationConfig {
             resources: Vec::new(),
             bypass_proxy: false,
             signals: OtlpSignals::default(),
+            critical_span_names: Vec::new(),
+            sampler: None,
         }
     }
 }
@@ -257,9 +457,17 @@ impl Application {
                 .unwrap_or(&config.service_name)
                 .clone(),
         )?;
+        let critical_span_names = config.critical_span_names;
+        let sampler = config.sampler;
         let resource = telemetry_resource(config.service_name, config.resources);
         Ok(Self::with_otlp_exporters(
-            names, resource, delivery, payload, exporters,
+            names,
+            resource,
+            delivery,
+            payload,
+            critical_span_names,
+            sampler,
+            exporters,
         ))
     }
 
@@ -268,6 +476,8 @@ impl Application {
         resource: Resource,
         delivery: DeliveryConfig,
         payload: Option<Arc<PayloadCounters>>,
+        critical_span_names: Vec<String>,
+        sampler: Option<Sampler>,
         (trace_exporter, metric_exporter, log_exporter): (
             Option<impl SpanExporter + 'static>,
             Option<impl PushMetricExporter>,
@@ -279,6 +489,21 @@ impl Application {
         let mut logger = SdkLoggerProvider::builder().with_resource(resource);
 
         if let Some(exporter) = trace_exporter {
+            let names: Vec<_> = critical_span_names
+                .into_iter()
+                .filter(|name| !name.is_empty())
+                .collect();
+            if !names.is_empty() {
+                tracer = tracer.with_sampler(CriticalSampler {
+                    names,
+                    delegate: sampler.map_or_else(
+                        || opentelemetry_sdk::trace::Config::default().sampler,
+                        |value| Box::new(value),
+                    ),
+                });
+            } else if let Some(sampler) = sampler {
+                tracer = tracer.with_sampler(sampler);
+            }
             let mut processor = BatchSpanProcessor::builder(exporter);
             if let Some(batch) = delivery.traces {
                 processor = processor.with_batch_config(
@@ -379,7 +604,7 @@ pub(crate) fn http_exporters(
                         .with_http()
                         .with_protocol(protocol)
                         .with_http_client(PayloadClient {
-                            inner: signal.http_client(bypass_proxy, delivery.request_timeout)?,
+                            inner: signal.http_client(bypass_proxy, delivery.request_timeout_for(signal))?,
                             signal: PayloadSignal::$signal,
                             max_bytes: delivery.max_request_bytes,
                             counters: Arc::clone(&payload),
@@ -387,7 +612,7 @@ pub(crate) fn http_exporters(
                     if let Some(base) = endpoint {
                         builder = builder.with_endpoint(signal_endpoint(base, signal.path())?);
                     }
-                    if let Some(timeout) = delivery.request_timeout {
+                    if let Some(timeout) = delivery.request_timeout_for(signal) {
                         builder = builder.with_timeout(timeout);
                     }
                     Some(builder.build()?)

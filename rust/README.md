@@ -87,6 +87,18 @@ Full queues drop incoming records so application threads can continue. Consider
 sampling and keeping records small when choosing limits. Hosts that configure
 signals independently can set ApplicationConfig::signals so disabled signals
 start no exporter workers. Enabled signals continue to export independently.
+Hosts may set `ApplicationConfig::critical_span_names` to sample matching
+spans regardless of the SDK sampler; other spans retain the SDK environment
+policy. When this policy is enabled, a span with the boolean attribute
+`gotel.observation.retained` is sampled as well. Empty name fragments are ignored.
+
+Use `DeliveryConfig::with_default_request_timeout(duration)` to set a fallback
+for each signal without an OTLP timeout setting. A signal-specific timeout
+wins over the global OTLP timeout; either takes precedence over the fallback.
+An explicit `request_timeout` in `DeliveryConfig` overrides those settings.
+The fallback applies to HTTP and gRPC exporters. Both timeout values must be
+positive. When constructing `DeliveryConfig` with a struct literal, include
+`default_request_timeout` or use `..DeliveryConfig::default()`.
 
 Set `DeliveryConfig::max_request_bytes` to split large uncompressed OTLP/HTTP
 protobuf requests on the export worker. Each emitted request preserves resource
@@ -116,7 +128,56 @@ Stop telemetry producers before shutdown. `Application::begin_shutdown` starts
 a coordinator off the calling thread. Wait on its handle with your shutdown
 budget if accepted telemetry needs to reach the collector. Traces, logs, and
 metrics drain concurrently. Timing out leaves the drain running for as long as
-the process stays up. Abrupt process termination can lose in-memory telemetry.
+the process stays up; retain the handle to wait again. A successful or failed
+completion consumes its result. Abrupt process termination can lose in-memory
+telemetry.
+
+Hosts with work that may still be finishing can share an `OperationTracker`
+across producers and start spans with `Application::tracked_operation`. It
+acquires a permit before creating the span; `None` means admission has closed.
+The permit is released after the operation finishes or unwinds. On a control
+thread, call `tracker.close_and_wait()` before the final provider drain. Call
+`tracker.close()` first if admission must close immediately on another thread;
+it does not wait for operations to finish. `close_and_wait_timeout()` provides
+a bounded control-thread wait; on timeout admission stays closed and the host
+can retry before shutting down providers. `close_and_wait()`
+closes admission and waits for admitted operations without making producer
+threads wait for the exporter. Do not call it from an operation that holds a
+permit, and keep the process alive until the drain finishes. It tracks only
+operations created with that tracker; stop other telemetry producers separately.
+
+Use `Shutdown::try_wait` to poll without blocking, or `Shutdown::wait` to wait
+for a bounded duration. A completed result is consumed; a timeout leaves the
+same handle available for another wait.
+
+For a non-final drain, `Application::begin_flush` starts a coordinator without
+stopping the providers. A timed-out wait may be retried on the same handle.
+Only records submitted before the flush starts are candidates for that flush;
+stop producers before the final shutdown to drain accepted work.
+
+For rare failure paths, `FlushWorker::new(&app)` starts a dedicated worker with
+a one-request queue. `request()` never waits for an exporter; `try_request()`
+also reports `Queued`, `Coalesced`, or `Stopped`. A coalesced notification means
+there is already a request waiting, not that a specific record was exported.
+For a lock-free notification from many producers, clone `worker.signal()` and
+call `signal.request()`. Its atomic flag coalesces requests and the worker checks
+it within 50 ms. The signal does not keep the worker alive or confirm export.
+To reuse a signal after a restart, finish the old worker before attaching the
+signal to the replacement with `FlushWorker::with_signal`.
+When `install_panic_flush_hook` is installed, an `Operation` requests another
+flush after ending its span during unwinding. The hook's initial request can be
+handled before that span ends; the later request closes that gap. Independently
+managed spans still need a flush request after they end.
+During orderly shutdown, stop producers and call `finish()` on a thread allowed
+to wait before shutting down the providers. It drains queued requests and
+returns any flush error. Neither a panic hook nor a background flush can
+guarantee delivery after abrupt process termination.
+Alternatively, `begin_finish()` starts the drain on a coordinator thread and
+returns a handle that can be polled or waited on; finish that drain before
+shutting down the providers.
+If an exporter unwinds during a flush, the worker records an error and stays
+available for later requests. Its own panic does not enqueue another flush;
+the previous panic hook still runs.
 
 
 Query helpers return driver results and errors unchanged. SQL literals are

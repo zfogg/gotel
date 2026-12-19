@@ -108,6 +108,7 @@ fn exports_all_signals_to_prefixed_endpoint() {
             logs: Some(batch),
             metric_interval: Some(Duration::from_secs(60)),
             request_timeout: Some(Duration::from_secs(5)),
+            default_request_timeout: None,
             max_request_bytes: Some(1024 * 1024),
         },
     )

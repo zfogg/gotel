@@ -192,6 +192,16 @@ impl Operation {
     }
 }
 
+impl Drop for Operation {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            // Finish the failed span before notifying the background worker.
+            drop(self.inner.take());
+            super::request_panic_flush();
+        }
+    }
+}
+
 pub(super) fn emit_event(
     logger: &SdkLogger,
     context: &Context,

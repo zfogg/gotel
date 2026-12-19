@@ -1,10 +1,63 @@
 use crate::Application;
 use opentelemetry_sdk::error::{OTelSdkError, OTelSdkResult};
 use std::{
-    sync::mpsc::{self, Receiver, RecvTimeoutError},
+    cell::Cell,
+    panic::{AssertUnwindSafe, catch_unwind},
+    sync::{Arc, OnceLock, atomic::{AtomicBool, Ordering}, mpsc::{self, Receiver, RecvTimeoutError, TryRecvError, TrySendError}},
     thread,
     time::Duration,
 };
+
+thread_local! {
+    static FLUSHING: Cell<bool> = const { Cell::new(false) };
+}
+
+static PANIC_NOTIFICATION: OnceLock<fn()> = OnceLock::new();
+
+// The hook runs before unwinding. Operations request another coalesced flush
+// after ending their span so an early hook-triggered flush cannot miss it.
+pub(crate) fn notify_after_unwind() {
+    if !FLUSHING.with(Cell::get) {
+        if let Some(notify) = PANIC_NOTIFICATION.get() { notify(); }
+    }
+}
+
+pub(crate) fn guarded_delivery(
+    operation: &str,
+    deliver: impl FnOnce() -> OTelSdkResult,
+) -> OTelSdkResult {
+    let previous = FLUSHING.with(|state| state.replace(true));
+    let result = catch_unwind(AssertUnwindSafe(deliver)).unwrap_or_else(|_| {
+        Err(OTelSdkError::InternalFailure(
+            format!("telemetry provider panicked during {operation}"),
+        ))
+    });
+    FLUSHING.with(|state| state.set(previous));
+    result
+}
+
+fn run_flush_worker(
+    receiver: Receiver<()>,
+    urgent: &AtomicBool,
+    mut flush: impl FnMut() -> OTelSdkResult,
+) -> OTelSdkResult {
+    let mut result = Ok(());
+    loop {
+        let notification = match receiver.recv_timeout(Duration::from_millis(50)) {
+            Ok(()) => true,
+            Err(RecvTimeoutError::Timeout) => false,
+            Err(RecvTimeoutError::Disconnected) => break,
+        };
+        let pending = urgent.swap(false, Ordering::AcqRel);
+        if notification || pending {
+            if let Err(error) = guarded_delivery("flush", &mut flush) { result = Err(error); }
+        }
+    }
+    if urgent.swap(false, Ordering::AcqRel) {
+        if let Err(error) = guarded_delivery("final flush", &mut flush) { result = Err(error); }
+    }
+    result
+}
 
 /// A pending drain of the application's owned OpenTelemetry providers.
 ///
@@ -14,26 +67,232 @@ pub struct Shutdown {
     done: Receiver<OTelSdkResult>,
 }
 
+/// A pending flush of an application's owned providers.
+///
+/// Dropping the handle does not cancel the worker. Keep the process and the
+/// application alive until it completes if buffered records are needed.
+pub struct Flush {
+    done: Receiver<OTelSdkResult>,
+}
+
+/// A dedicated, coalescing flush worker for rare failure paths.
+/// Requesting a flush never waits for the worker or exporter. Stop producers,
+/// then call `finish` on a thread allowed to wait before provider shutdown.
+pub struct FlushWorker {
+    sender: Option<mpsc::SyncSender<()>>,
+    worker: Option<thread::JoinHandle<OTelSdkResult>>,
+    urgent: Arc<AtomicBool>,
+}
+
+/// Cloneable, lock-free flush notification for producer and panic paths.
+/// Stop producers before finishing the worker. This handle does not keep the
+/// worker alive; a request while no worker is attached remains pending until a
+/// replacement is attached, and is lost if no replacement ever starts.
+#[derive(Clone, Default)]
+pub struct FlushSignal {
+    urgent: Arc<AtomicBool>,
+}
+
+impl FlushSignal {
+    /// Request a flush without waiting. Returns true when this request sets a
+    /// previously clear flag; false means another request is already pending.
+    pub fn request(&self) -> bool {
+        !self.urgent.swap(true, Ordering::AcqRel)
+    }
+}
+
+/// Result of a nonblocking request to the failure-flush worker.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FlushRequest {
+    /// A new flush was placed in the worker's queue.
+    Queued,
+    /// A flush request is already pending in the queue.
+    Coalesced,
+    /// The worker has stopped and cannot accept a request.
+    Stopped,
+}
+
+impl FlushWorker {
+    pub fn new(app: &Application) -> std::io::Result<Self> {
+        Self::with_request_flag(app, Arc::new(AtomicBool::new(false)))
+    }
+
+    /// Attach a reusable signal to this worker. The same signal may be used
+    /// for a replacement worker after the previous worker has finished.
+    pub fn with_signal(app: &Application, signal: &FlushSignal) -> std::io::Result<Self> {
+        Self::with_request_flag(app, Arc::clone(&signal.urgent))
+    }
+
+    /// Share a coalescing flag with panic hooks or other nonblocking producers.
+    /// Setting it to true requests a drain without taking a lock or sending on a
+    /// channel; an idle worker checks it within 50 ms. Stop producers before
+    /// finishing the worker so no request arrives after its final drain.
+    pub fn with_request_flag(app: &Application, urgent: Arc<AtomicBool>) -> std::io::Result<Self> {
+        let app = app.background_copy();
+        let (sender, receiver) = mpsc::sync_channel(1);
+        let worker_urgent = Arc::clone(&urgent);
+        let worker = thread::Builder::new()
+            .name("gotel-failure-flush".into())
+            .spawn(move || run_flush_worker(receiver, &worker_urgent, || app.force_flush()))?;
+        Ok(Self {
+            sender: Some(sender),
+            worker: Some(worker),
+            urgent,
+        })
+    }
+
+    /// Obtain a cloneable signal for lock-free, coalesced flush requests.
+    pub fn signal(&self) -> FlushSignal {
+        FlushSignal { urgent: Arc::clone(&self.urgent) }
+    }
+
+    /// Enqueue or coalesce a request without blocking the caller.
+    pub fn request(&self) {
+        let _ = self.try_request();
+    }
+
+    /// Enqueue without waiting, reporting whether the request was queued,
+    /// coalesced with a pending request, or could not reach the worker.
+    pub fn try_request(&self) -> FlushRequest {
+        let Some(sender) = &self.sender else {
+            return FlushRequest::Stopped;
+        };
+        match sender.try_send(()) {
+            Ok(()) => FlushRequest::Queued,
+            Err(TrySendError::Full(())) => FlushRequest::Coalesced,
+            Err(TrySendError::Disconnected(())) => FlushRequest::Stopped,
+        }
+    }
+
+    /// Close the queue and wait for queued flushes on the calling thread.
+    pub fn finish(mut self) -> OTelSdkResult {
+        drop(self.sender.take());
+        self.worker
+            .take()
+            .expect("worker exists until finish")
+            .join()
+            .unwrap_or_else(|_| {
+                Err(OTelSdkError::InternalFailure(
+                    "telemetry flush worker panicked".into(),
+                ))
+            })
+    }
+
+    /// Stop accepting requests and drain on a coordinator thread. The
+    /// returned handle supports polling or waiting without blocking producers.
+    /// Stop producers before calling this method and wait for completion
+    /// before shutting down the providers.
+    pub fn begin_finish(self) -> std::io::Result<Flush> {
+        let (report, done) = mpsc::sync_channel(1);
+        thread::Builder::new()
+            .name("gotel-failure-flush-drain".into())
+            .spawn(move || {
+                let _ = report.send(self.finish());
+            })?;
+        Ok(Flush { done })
+    }
+}
+
+/// Install during process startup to request a nonblocking flush for panics on
+/// any thread. The previous hook is retained and runs after the notification.
+/// Callers should install once and keep the notification valid for the process.
+/// The first notifier also receives requests after operation spans end during
+/// unwinding, even if the hook is subsequently installed again.
+pub fn install_panic_flush_hook(notify: fn()) {
+    let _ = PANIC_NOTIFICATION.set(notify);
+    let previous = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        if !FLUSHING.with(Cell::get) {
+            notify();
+        }
+        previous(info);
+    }));
+}
+
+fn wait_for(done: &Receiver<OTelSdkResult>, timeout: Duration) -> OTelSdkResult {
+    match done.recv_timeout(timeout) {
+        Ok(result) => result,
+        Err(RecvTimeoutError::Timeout) => Err(OTelSdkError::Timeout(timeout)),
+        Err(RecvTimeoutError::Disconnected) => Err(OTelSdkError::InternalFailure(
+            "telemetry worker stopped without a result".into(),
+        )),
+    }
+}
+
+fn poll_for(done: &Receiver<OTelSdkResult>) -> Option<OTelSdkResult> {
+    match done.try_recv() {
+        Ok(result) => Some(result),
+        Err(TryRecvError::Empty) => None,
+        Err(TryRecvError::Disconnected) => Some(Err(OTelSdkError::InternalFailure(
+            "telemetry worker stopped without a result".into(),
+        ))),
+    }
+}
+
+fn wait_until_done(done: &Receiver<OTelSdkResult>) -> OTelSdkResult {
+    done.recv().unwrap_or_else(|_| {
+        Err(OTelSdkError::InternalFailure(
+            "telemetry worker stopped without a result".into(),
+        ))
+    })
+}
+
+impl Flush {
+    pub(crate) fn start(app: Application) -> std::io::Result<Self> {
+        let (report, done) = mpsc::sync_channel(1);
+        thread::Builder::new()
+            .name("gotel-flush".into())
+            .spawn(move || {
+                let _ = report.send(guarded_delivery("flush coordinator", || app.force_flush()));
+            })?;
+        Ok(Self { done })
+    }
+
+    /// Wait for completion up to the deadline. A timeout can be retried;
+    /// a completed result is consumed.
+    pub fn wait(&self, timeout: Duration) -> OTelSdkResult {
+        wait_for(&self.done, timeout)
+    }
+
+    /// Wait until the flush completes. Use this on a shutdown worker when
+    /// provider shutdown must not race an in-progress flush.
+    pub fn wait_until_finished(&self) -> OTelSdkResult {
+        wait_until_done(&self.done)
+    }
+
+    /// Return a completed result without waiting, or `None` while flushing.
+    /// A completed result is consumed.
+    pub fn try_wait(&self) -> Option<OTelSdkResult> {
+        poll_for(&self.done)
+    }
+}
+
 impl Shutdown {
     pub(crate) fn start(app: Application) -> std::io::Result<Self> {
         let (report, done) = mpsc::sync_channel(1);
         thread::Builder::new()
             .name("gotel-shutdown".into())
             .spawn(move || {
-                let _ = report.send(app.shutdown());
+                let _ = report.send(guarded_delivery("shutdown coordinator", || app.shutdown()));
             })?;
         Ok(Self { done })
     }
 
-    /// Wait at most the supplied duration. A timeout leaves the drain in progress.
-    pub fn wait(self, timeout: Duration) -> OTelSdkResult {
-        match self.done.recv_timeout(timeout) {
-            Ok(result) => result,
-            Err(RecvTimeoutError::Timeout) => Err(OTelSdkError::Timeout(timeout)),
-            Err(RecvTimeoutError::Disconnected) => Err(OTelSdkError::InternalFailure(
-                "telemetry shutdown worker stopped without a result".into(),
-            )),
-        }
+    /// Wait at most the supplied duration. A timeout leaves the drain in progress
+    /// and the handle may be used to wait again. A completed result is consumed.
+    pub fn wait(&self, timeout: Duration) -> OTelSdkResult {
+        wait_for(&self.done, timeout)
+    }
+
+    /// Wait until shutdown completes. Call this on a thread allowed to block.
+    pub fn wait_until_finished(&self) -> OTelSdkResult {
+        wait_until_done(&self.done)
+    }
+
+    /// Return a completed result without waiting, or `None` while draining.
+    /// A completed result is consumed.
+    pub fn try_wait(&self) -> Option<OTelSdkResult> {
+        poll_for(&self.done)
     }
 }
 
@@ -61,25 +320,32 @@ pub struct DeliveryConfig {
     pub metric_interval: Option<Duration>,
     /// Timeout for a single OTLP request.
     pub request_timeout: Option<Duration>,
+    /// Fallback for each signal without an explicit timeout or OTEL setting.
+    pub default_request_timeout: Option<Duration>,
     /// Maximum encoded bytes per uncompressed OTLP/HTTP protobuf request.
     /// Oversized batches split at record boundaries. A record that cannot fit
-    /// by itself is counted and skipped.
+    /// by itself is counted and skipped. Compressed requests are rejected,
+    /// because their uncompressed size cannot be verified by this limiter.
     pub max_request_bytes: Option<usize>,
 }
 
 #[cfg(feature = "otlp-core")]
 impl DeliveryConfig {
-    /// Apply an application timeout when no configured OTEL timeout is present.
-    /// An explicit timeout already in this delivery configuration is preserved.
+    /// Apply an application fallback separately to each signal without an
+    /// explicit delivery timeout or a signal-specific/global OTEL timeout.
     pub fn with_default_request_timeout(mut self, timeout: Duration) -> Self {
-        if self.request_timeout.is_none()
-            && !crate::otlp_env::Signal::ALL
-                .iter()
-                .any(|signal| signal.has_setting("TIMEOUT"))
-        {
-            self.request_timeout = Some(timeout);
-        }
+        self.default_request_timeout = Some(timeout);
         self
+    }
+
+    fn timeout_for_setting(self, has_otel_timeout: bool) -> Option<Duration> {
+        self.request_timeout.or_else(|| {
+            if has_otel_timeout { None } else { self.default_request_timeout }
+        })
+    }
+
+    pub(crate) fn request_timeout_for(self, signal: crate::otlp_env::Signal) -> Option<Duration> {
+        self.timeout_for_setting(signal.has_setting("TIMEOUT"))
     }
 
     pub(crate) fn validate(self) -> Result<(), crate::InitError> {
@@ -99,6 +365,7 @@ impl DeliveryConfig {
         for (name, timeout) in [
             ("metric interval", self.metric_interval),
             ("request timeout", self.request_timeout),
+            ("default request timeout", self.default_request_timeout),
         ] {
             if timeout.is_some_and(|value| value.is_zero()) {
                 return Err(format!("OpenTelemetry {name} must be positive").into());
@@ -110,13 +377,501 @@ impl DeliveryConfig {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(feature = "otlp-core")]
+    #[test]
+    fn default_request_timeout_is_resolved_per_signal() {
+        use super::DeliveryConfig;
+        use std::time::Duration;
+        let fallback = Duration::from_secs(2);
+        let explicit = Duration::from_secs(7);
+        let config = DeliveryConfig::default().with_default_request_timeout(fallback);
+        assert_eq!(config.timeout_for_setting(false), Some(fallback));
+        assert_eq!(config.timeout_for_setting(true), None);
+        let configured = DeliveryConfig { request_timeout: Some(explicit), ..config };
+        assert_eq!(configured.timeout_for_setting(false), Some(explicit));
+        assert_eq!(configured.timeout_for_setting(true), Some(explicit));
+        assert!(DeliveryConfig::default().with_default_request_timeout(Duration::ZERO).validate().is_err());
+    }
+
     use super::*;
     use opentelemetry_sdk::{
-        logs::SdkLoggerProvider,
+        logs::{LogProcessor, SdkLogRecord, SdkLoggerProvider},
         metrics::SdkMeterProvider,
         trace::{SdkTracerProvider, SpanData, SpanProcessor},
     };
     use std::sync::Mutex;
+
+    #[test]
+    fn flush_worker_continues_after_exporter_panic() {
+        let (send, receive) = mpsc::sync_channel(1);
+        let (processed, seen) = mpsc::channel();
+        let worker = thread::spawn(move || {
+            let mut attempts = 0;
+            run_flush_worker(receive, &AtomicBool::new(false), || {
+                attempts += 1;
+                processed.send(attempts).unwrap();
+                if attempts == 1 {
+                    panic!("exporter fixture");
+                }
+                Ok(())
+            })
+        });
+        send.send(()).unwrap();
+        assert_eq!(seen.recv_timeout(Duration::from_secs(1)).unwrap(), 1);
+        send.send(()).unwrap();
+        assert_eq!(seen.recv_timeout(Duration::from_secs(1)).unwrap(), 2);
+        drop(send);
+        assert!(worker.join().unwrap().is_err());
+    }
+
+    #[test]
+    fn pending_flag_is_drained_after_channel_closes() {
+        let (sender, receiver) = mpsc::sync_channel(1);
+        drop(sender);
+        let flag = AtomicBool::new(true);
+        let mut calls = 0;
+        run_flush_worker(receiver, &flag, || { calls += 1; Ok(()) }).unwrap();
+        assert_eq!(calls, 1);
+        assert!(!flag.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn pending_flag_wakes_an_idle_worker_without_channel_notification() {
+        let (sender, receiver) = mpsc::sync_channel(1);
+        let flag = Arc::new(AtomicBool::new(false));
+        let worker_flag = Arc::clone(&flag);
+        let (flushed, observed) = mpsc::channel();
+        let worker = thread::spawn(move || run_flush_worker(receiver, &worker_flag, || {
+            flushed.send(()).unwrap();
+            Ok(())
+        }));
+        flag.store(true, Ordering::Release);
+        observed.recv_timeout(Duration::from_secs(1)).unwrap();
+        drop(sender);
+        worker.join().unwrap().unwrap();
+        assert!(observed.try_recv().is_err());
+    }
+
+    #[test]
+    fn pending_failure_signal_is_drained_after_an_in_flight_flush() {
+        let (sender, receiver) = mpsc::sync_channel(1);
+        let pending = Arc::new(AtomicBool::new(false));
+        let worker_pending = Arc::clone(&pending);
+        let (started, observed) = mpsc::channel();
+        let (resume, resumed) = mpsc::channel();
+        let worker = thread::spawn(move || {
+            let mut calls = 0;
+            run_flush_worker(receiver, &worker_pending, || {
+                calls += 1;
+                started.send(calls).unwrap();
+                if calls == 1 {
+                    resumed.recv().unwrap();
+                }
+                Ok(())
+            })
+        });
+        sender.send(()).unwrap();
+        assert_eq!(observed.recv_timeout(Duration::from_secs(1)).unwrap(), 1);
+        pending.store(true, Ordering::Release);
+        drop(sender);
+        resume.send(()).unwrap();
+        worker.join().unwrap().unwrap();
+        assert_eq!(observed.try_recv().unwrap(), 2);
+        assert!(observed.try_recv().is_err());
+        assert!(!pending.load(Ordering::Acquire));
+    }
+
+    #[derive(Debug)]
+    struct PanicDelivery;
+
+    impl SpanProcessor for PanicDelivery {
+        fn on_start(&self, _: &mut opentelemetry_sdk::trace::Span, _: &opentelemetry::Context) {}
+        fn on_end(&self, _: SpanData) {}
+        fn force_flush(&self) -> OTelSdkResult {
+            panic!("test flush panic")
+        }
+        fn shutdown_with_timeout(&self, _: Duration) -> OTelSdkResult {
+            panic!("test shutdown panic")
+        }
+    }
+
+    #[test]
+    fn panic_hook_notifies_and_chains_previous_hook() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        static NOTIFIED: AtomicBool = AtomicBool::new(false);
+        static CHAINED: AtomicBool = AtomicBool::new(false);
+        static REQUESTS: AtomicUsize = AtomicUsize::new(0);
+        if std::env::var_os("TEST_TELEMETRY_HOOK_CHILD").is_some() {
+            std::panic::set_hook(Box::new(|_| {
+                CHAINED.store(true, Ordering::Release);
+            }));
+            install_panic_flush_hook(|| {
+                NOTIFIED.store(true, Ordering::Release);
+                REQUESTS.fetch_add(1, Ordering::AcqRel);
+            });
+            assert!(guarded_delivery("flush", || panic!("exporter fixture")).is_err());
+            assert!(!NOTIFIED.load(Ordering::Acquire));
+            assert!(CHAINED.swap(false, Ordering::AcqRel));
+            assert!(guarded_delivery("flush", || Ok(())).is_ok());
+            let tracer = SdkTracerProvider::builder()
+                .with_span_processor(PanicDelivery)
+                .build();
+            let app = Application::with_providers(
+                "panic-delivery-test",
+                tracer,
+                SdkMeterProvider::default(),
+                SdkLoggerProvider::builder().build(),
+            )
+            .unwrap();
+            assert!(app.force_flush().is_err());
+            assert!(!NOTIFIED.load(Ordering::Acquire));
+            assert!(CHAINED.swap(false, Ordering::AcqRel));
+            assert!(app.begin_flush().unwrap().wait_until_finished().is_err());
+            assert!(!NOTIFIED.load(Ordering::Acquire));
+            assert!(CHAINED.swap(false, Ordering::AcqRel));
+            assert!(app.begin_shutdown().unwrap().wait_until_finished().is_err());
+            assert!(!NOTIFIED.load(Ordering::Acquire));
+            assert!(CHAINED.swap(false, Ordering::AcqRel));
+            assert!(std::thread::spawn(|| panic!("fixture")).join().is_err());
+            assert!(NOTIFIED.load(Ordering::Acquire));
+            assert!(CHAINED.load(Ordering::Acquire));
+            REQUESTS.store(0, Ordering::Release);
+            let app = Application::with_providers(
+                "unwind-test", SdkTracerProvider::builder().build(), SdkMeterProvider::default(),
+                SdkLoggerProvider::builder().build(),
+            ).unwrap();
+            let operation = app.operation(&opentelemetry::Context::new(), "work",
+                opentelemetry::trace::SpanKind::Internal).unwrap();
+            assert!(std::thread::spawn(move || { let _operation = operation; panic!("operation fixture") }).join().is_err());
+            assert_eq!(REQUESTS.load(Ordering::Acquire), 2);
+            return;
+        }
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "delivery::tests::panic_hook_notifies_and_chains_previous_hook",
+            ])
+            .env("TEST_TELEMETRY_HOOK_CHILD", "1")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed")
+        );
+    }
+
+    #[test]
+    fn shutdown_poll_is_nonblocking_and_reports_completion() {
+        let (send, done) = mpsc::sync_channel(1);
+        let shutdown = Shutdown { done };
+        assert!(shutdown.try_wait().is_none());
+        send.send(Ok(())).unwrap();
+        assert!(matches!(shutdown.try_wait(), Some(Ok(()))));
+    }
+
+    #[test]
+    fn shutdown_poll_reports_disconnected_worker() {
+        let (send, done) = mpsc::sync_channel(1);
+        let shutdown = Shutdown { done };
+        drop(send);
+        assert!(matches!(
+            shutdown.try_wait(),
+            Some(Err(OTelSdkError::InternalFailure(_)))
+        ));
+    }
+
+    #[test]
+    fn flush_wait_until_finished_reports_completion_and_disconnection() {
+        let (send, done) = mpsc::sync_channel(1);
+        let flush = Flush { done };
+        send.send(Ok(())).unwrap();
+        assert!(flush.wait_until_finished().is_ok());
+
+        let (send, done) = mpsc::sync_channel(1);
+        drop(send);
+        assert!(matches!(
+            (Flush { done }).wait_until_finished(),
+            Err(OTelSdkError::InternalFailure(_))
+        ));
+    }
+
+    #[test]
+    fn shutdown_wait_until_finished_reports_worker_failure() {
+        let (send, done) = mpsc::sync_channel(1);
+        drop(send);
+        assert!(matches!(
+            (Shutdown { done }).wait_until_finished(),
+            Err(OTelSdkError::InternalFailure(_))
+        ));
+    }
+
+    #[derive(Debug)]
+    struct PausedFlush {
+        started: mpsc::Sender<()>,
+        resume: Mutex<Receiver<()>>,
+    }
+
+    impl SpanProcessor for PausedFlush {
+        fn on_start(&self, _: &mut opentelemetry_sdk::trace::Span, _: &opentelemetry::Context) {}
+        fn on_end(&self, _: SpanData) {}
+        fn force_flush(&self) -> OTelSdkResult {
+            self.started.send(()).unwrap();
+            self.resume
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(2))
+                .map_err(|_| OTelSdkError::Timeout(Duration::from_secs(2)))
+        }
+        fn shutdown_with_timeout(&self, _: Duration) -> OTelSdkResult {
+            Ok(())
+        }
+    }
+
+    #[derive(Debug)]
+    struct ObserveFlush(mpsc::Sender<()>);
+
+    impl LogProcessor for ObserveFlush {
+        fn emit(&self, _: &mut SdkLogRecord, _: &opentelemetry::InstrumentationScope) {}
+        fn force_flush(&self) -> OTelSdkResult {
+            self.0.send(()).unwrap();
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn flush_request_reports_queue_and_disconnection_without_waiting() {
+        let (sender, receiver) = mpsc::sync_channel(1);
+        let worker = FlushWorker {
+            sender: Some(sender),
+            worker: None,
+            urgent: Arc::new(AtomicBool::new(false)),
+        };
+        assert_eq!(worker.try_request(), FlushRequest::Queued);
+        assert_eq!(worker.try_request(), FlushRequest::Coalesced);
+        assert_eq!(receiver.try_recv(), Ok(()));
+        drop(receiver);
+        assert_eq!(worker.try_request(), FlushRequest::Stopped);
+    }
+
+    #[test]
+    fn cloned_flush_signals_coalesce_without_a_channel() {
+        let first = FlushSignal::default();
+        let urgent = Arc::clone(&first.urgent);
+        let second = first.clone();
+        assert!(first.request());
+        assert!(!second.request());
+        assert!(urgent.swap(false, Ordering::AcqRel));
+        assert!(second.request());
+    }
+
+    #[test]
+    fn concurrent_flush_signals_share_one_pending_request() {
+        let signal = FlushSignal { urgent: Arc::new(AtomicBool::new(false)) };
+        let first = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                let signal = signal.clone();
+                let first = Arc::clone(&first);
+                scope.spawn(move || {
+                    if signal.request() {
+                        first.fetch_add(1, Ordering::Relaxed);
+                    }
+                });
+            }
+        });
+        assert_eq!(first.load(Ordering::Relaxed), 1);
+        assert!(signal.urgent.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn flush_signal_can_be_reattached_to_a_replacement_worker() {
+        let (sent, observed) = mpsc::channel();
+        let logger = SdkLoggerProvider::builder().with_log_processor(ObserveFlush(sent)).build();
+        let app = Application::with_providers(
+            "signal-restart", SdkTracerProvider::builder().build(),
+            SdkMeterProvider::default(), logger,
+        ).unwrap();
+        let signal = FlushSignal::default();
+        for _ in 0..2 {
+            let worker = FlushWorker::with_signal(&app, &signal).unwrap();
+            assert!(signal.request());
+            worker.finish().unwrap();
+            assert!(observed.try_recv().is_ok());
+        }
+        assert!(observed.try_recv().is_err());
+    }
+
+    #[test]
+    fn failure_flush_worker_coalesces_concurrent_requests_and_drains() {
+        let (started, started_rx) = mpsc::channel();
+        let (resume, resume_rx) = mpsc::channel();
+        let tracer = SdkTracerProvider::builder()
+            .with_span_processor(PausedFlush {
+                started,
+                resume: Mutex::new(resume_rx),
+            })
+            .build();
+        let app = Application::with_providers(
+            "worker-test",
+            tracer,
+            SdkMeterProvider::default(),
+            SdkLoggerProvider::builder().build(),
+        )
+        .unwrap();
+        let worker = FlushWorker::new(&app).unwrap();
+        worker.request();
+        started_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+        thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(|| worker.request());
+            }
+        });
+        resume.send(()).unwrap();
+        resume.send(()).unwrap();
+        worker.finish().unwrap();
+        assert_eq!(started_rx.try_iter().count(), 1);
+    }
+
+    #[test]
+    fn failure_flush_worker_can_drain_asynchronously() {
+        let (started, started_rx) = mpsc::channel();
+        let (resume, resume_rx) = mpsc::channel();
+        let tracer = SdkTracerProvider::builder()
+            .with_span_processor(PausedFlush {
+                started,
+                resume: Mutex::new(resume_rx),
+            })
+            .build();
+        let app = Application::with_providers(
+            "worker-test",
+            tracer,
+            SdkMeterProvider::default(),
+            SdkLoggerProvider::builder().build(),
+        )
+        .unwrap();
+        let worker = FlushWorker::new(&app).unwrap();
+        worker.request();
+        started_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+        let drain = worker.begin_finish().unwrap();
+        assert!(drain.try_wait().is_none());
+        assert!(matches!(
+            drain.wait(Duration::ZERO),
+            Err(OTelSdkError::Timeout(_))
+        ));
+        resume.send(()).unwrap();
+        drain.wait(Duration::from_secs(1)).unwrap();
+    }
+
+    #[derive(Debug)]
+    struct FailingFlush;
+
+    impl SpanProcessor for FailingFlush {
+        fn on_start(&self, _: &mut opentelemetry_sdk::trace::Span, _: &opentelemetry::Context) {}
+        fn on_end(&self, _: SpanData) {}
+        fn force_flush(&self) -> OTelSdkResult {
+            Err(OTelSdkError::InternalFailure(
+                "fixture flush failure".into(),
+            ))
+        }
+        fn shutdown_with_timeout(&self, _: Duration) -> OTelSdkResult {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn failure_flush_worker_reports_failed_drain_at_finish() {
+        let tracer = SdkTracerProvider::builder()
+            .with_span_processor(FailingFlush)
+            .build();
+        let app = Application::with_providers(
+            "failure-test",
+            tracer,
+            SdkMeterProvider::default(),
+            SdkLoggerProvider::builder().build(),
+        )
+        .unwrap();
+        let worker = FlushWorker::new(&app).unwrap();
+        worker.request();
+        assert!(worker.finish().is_err());
+    }
+
+    #[test]
+    fn slow_trace_flush_does_not_delay_log_flush() {
+        let (started, started_rx) = mpsc::channel();
+        let (resume, resume_rx) = mpsc::channel();
+        let (logs, logs_rx) = mpsc::channel();
+        let tracer = SdkTracerProvider::builder()
+            .with_span_processor(PausedFlush {
+                started,
+                resume: Mutex::new(resume_rx),
+            })
+            .build();
+        let logger = SdkLoggerProvider::builder()
+            .with_log_processor(ObserveFlush(logs))
+            .build();
+        let app =
+            Application::with_providers("flush-test", tracer, SdkMeterProvider::default(), logger)
+                .unwrap();
+        let worker = app.begin_flush().unwrap();
+        started_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+        let log_result = logs_rx.recv_timeout(Duration::from_secs(1));
+        assert!(worker.try_wait().is_none());
+        assert!(matches!(
+            worker.wait(Duration::ZERO),
+            Err(OTelSdkError::Timeout(_))
+        ));
+        resume.send(()).unwrap();
+        log_result.unwrap();
+        worker.wait(Duration::from_secs(1)).unwrap();
+    }
+
+    #[derive(Debug)]
+    struct PanicShutdown;
+
+    impl SpanProcessor for PanicShutdown {
+        fn on_start(&self, _: &mut opentelemetry_sdk::trace::Span, _: &opentelemetry::Context) {}
+        fn on_end(&self, _: SpanData) {}
+        fn force_flush(&self) -> OTelSdkResult {
+            Ok(())
+        }
+        fn shutdown_with_timeout(&self, _: Duration) -> OTelSdkResult {
+            panic!("test shutdown panic")
+        }
+    }
+
+    #[derive(Debug)]
+    struct ReportShutdown(mpsc::Sender<()>);
+
+    impl LogProcessor for ReportShutdown {
+        fn emit(&self, _: &mut SdkLogRecord, _: &opentelemetry::InstrumentationScope) {}
+        fn force_flush(&self) -> OTelSdkResult {
+            Ok(())
+        }
+        fn shutdown_with_timeout(&self, _: Duration) -> OTelSdkResult {
+            let _ = self.0.send(());
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn shutdown_reports_panicking_provider_and_drains_others() {
+        let (logs, logs_rx) = mpsc::channel();
+        let tracer = SdkTracerProvider::builder()
+            .with_span_processor(PanicShutdown)
+            .build();
+        let logger = SdkLoggerProvider::builder()
+            .with_log_processor(ReportShutdown(logs))
+            .build();
+        let app = Application::with_providers(
+            "shutdown-panic",
+            tracer,
+            SdkMeterProvider::default(),
+            logger,
+        )
+        .unwrap();
+        let pending = app.begin_shutdown().unwrap();
+        assert!(pending.wait(Duration::from_secs(2)).is_err());
+        logs_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+    }
 
     #[derive(Debug)]
     struct PausedShutdown {
@@ -174,6 +929,7 @@ mod tests {
         ));
         resume.send(()).unwrap();
         finished_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        draining.wait(Duration::from_secs(3)).unwrap();
     }
 
     #[derive(Debug)]
@@ -195,11 +951,74 @@ mod tests {
         }
     }
 
+    #[derive(Debug)]
+    struct StalledLogExporter {
+        started: mpsc::Sender<()>,
+        resume: Mutex<Option<Receiver<()>>>,
+        exported: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl opentelemetry_sdk::logs::LogExporter for StalledLogExporter {
+        async fn export(&self, batch: opentelemetry_sdk::logs::LogBatch<'_>) -> OTelSdkResult {
+            self.exported.fetch_add(batch.iter().count(), Ordering::Relaxed);
+            let resume = self.resume.lock().unwrap().take();
+            if let Some(resume) = resume {
+                self.started.send(()).unwrap();
+                resume.recv_timeout(Duration::from_secs(5))
+                    .map_err(|_| OTelSdkError::Timeout(Duration::from_secs(5)))?;
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_saturated_log_queue_does_not_wait_for_export() {
+        use opentelemetry::logs::{Logger, LoggerProvider};
+        use opentelemetry_sdk::logs::{BatchConfigBuilder, BatchLogProcessor};
+        let (started, started_rx) = mpsc::channel();
+        let (resume, resume_rx) = mpsc::channel();
+        let exported = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let processor = BatchLogProcessor::builder(StalledLogExporter {
+            started, resume: Mutex::new(Some(resume_rx)), exported: Arc::clone(&exported),
+        }).with_batch_config(BatchConfigBuilder::default()
+            .with_max_queue_size(2)
+            .with_max_export_batch_size(1)
+            .with_scheduled_delay(Duration::from_secs(60))
+            .build()).build();
+        let app = Application::with_providers(
+            "log-saturation-test", SdkTracerProvider::builder().build(),
+            SdkMeterProvider::default(),
+            SdkLoggerProvider::builder().with_log_processor(processor).build(),
+        ).unwrap();
+        let logger = app.logger_provider().logger("test");
+        logger.emit(logger.create_log_record());
+        started_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+        let (produced, produced_rx) = mpsc::channel();
+        let producers: Vec<_> = (0..4).map(|_| {
+            let logger = logger.clone();
+            let produced = produced.clone();
+            thread::spawn(move || {
+                for _ in 0..64 { logger.emit(logger.create_log_record()); }
+                produced.send(()).unwrap();
+            })
+        }).collect();
+        let deadline = std::time::Instant::now() + Duration::from_secs(1);
+        let completed = (0..4).all(|_| produced_rx.recv_timeout(
+            deadline.saturating_duration_since(std::time::Instant::now())
+        ).is_ok());
+        resume.send(()).unwrap();
+        for producer in producers { producer.join().unwrap(); }
+        app.begin_shutdown().unwrap().wait(Duration::from_secs(2)).unwrap();
+        assert!(completed, "log producers waited for the stalled exporter");
+        let count = exported.load(Ordering::Relaxed);
+        assert!(count > 0 && count < 257, "unexpected exported log count: {count}");
+    }
+
     #[test]
     fn a_saturated_export_queue_does_not_block_producers() {
         use opentelemetry::{
-            trace::{Span, Tracer, TracerProvider},
             Context,
+            trace::{Span, Tracer, TracerProvider},
         };
         use opentelemetry_sdk::trace::{BatchConfigBuilder, BatchSpanProcessor};
         let (started, started_rx) = mpsc::channel();

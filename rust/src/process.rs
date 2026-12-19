@@ -4,7 +4,10 @@
 //! may continue to own and pass around an `Application` directly.
 use std::{
     io,
-    sync::{mpsc, Mutex, OnceLock},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc, Arc, Mutex, OnceLock,
+    },
     time::{Duration, SystemTime},
 };
 
@@ -25,7 +28,18 @@ pub use instrumentation::{Instrumentation, Operation};
 
 static APPLICATION: OnceLock<Application> = OnceLock::new();
 static STARTUP: Mutex<()> = Mutex::new(());
-static WINDOW_EXPORT: Mutex<Option<mpsc::SyncSender<()>>> = Mutex::new(None);
+struct WindowExporter {
+    sender: mpsc::SyncSender<()>,
+    worker: std::thread::JoinHandle<bool>,
+    urgent: Arc<AtomicBool>,
+}
+
+static WINDOW_EXPORT: Mutex<Option<WindowExporter>> = Mutex::new(None);
+// A panic must be recorded even if the registry is being locked by startup or
+// shutdown. The worker consumes this independently of the notification queue.
+static PANIC_FLUSH_PENDING: AtomicBool = AtomicBool::new(false);
+// Completed windows must survive registry contention just like panic drains.
+static WINDOW_FLUSH_PENDING: AtomicBool = AtomicBool::new(false);
 
 /// Own the registered providers for the life of a synchronous process entry point.
 pub struct Runtime {
@@ -108,23 +122,29 @@ impl Runtime {
         if APPLICATION.get().is_some() {
             return Err(io::Error::other("process telemetry was already started").into());
         }
+        let mut mailbox = WINDOW_EXPORT
+            .lock()
+            .map_err(|_| io::Error::other("metric window worker lock poisoned"))?;
         let app = Application::otlp_selected(config, delivery, !defaults.any(), defaults)?;
-        APPLICATION
-            .set(app)
-            .map_err(|_| io::Error::other("process telemetry was already started"))?;
+        let meter = app.meter_provider().clone();
+        let urgent = Arc::new(AtomicBool::new(false));
+        let worker_urgent = Arc::clone(&urgent);
         let (sender, receiver) = mpsc::sync_channel(1);
         let worker = std::thread::Builder::new()
             .name("otel-windows".into())
             .spawn(move || {
-                while receiver.recv().is_ok() {
-                    if let Some(app) = application() {
-                        let _ = app.meter_provider().force_flush();
-                    }
-                }
-            });
-        if let Ok(mut mailbox) = WINDOW_EXPORT.lock() {
-            *mailbox = worker.ok().map(|_| sender);
-        }
+                run_window_worker(receiver, &worker_urgent, &PANIC_FLUSH_PENDING, &WINDOW_FLUSH_PENDING, || {
+                    APPLICATION.get().map_or(Ok(()), |app| app.force_flush())
+                }, || meter.force_flush())
+            })?;
+        APPLICATION
+            .set(app)
+            .map_err(|_| io::Error::other("process telemetry was already started"))?;
+        *mailbox = Some(WindowExporter {
+            sender,
+            worker,
+            urgent,
+        });
         Ok(Some(Self { active: true }))
     }
 
@@ -135,6 +155,49 @@ impl Runtime {
     }
 }
 
+fn run_window_worker(
+    receiver: mpsc::Receiver<()>,
+    urgent: &AtomicBool,
+    panic_pending: &AtomicBool,
+    window_pending: &AtomicBool,
+    mut flush_all: impl FnMut() -> opentelemetry_sdk::error::OTelSdkResult,
+    mut flush_metrics: impl FnMut() -> opentelemetry_sdk::error::OTelSdkResult,
+) -> bool {
+    let mut succeeded = true;
+    loop {
+        // A panic can fail to acquire the registry lock and thus cannot wake
+        // the channel. Bound the delay before checking its lock-free flag.
+        let notification = match receiver.recv_timeout(Duration::from_millis(50)) {
+            Ok(()) => true,
+            Err(mpsc::RecvTimeoutError::Timeout) => false,
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        };
+        let requested = urgent.swap(false, Ordering::AcqRel);
+        let panicked = panic_pending.swap(false, Ordering::AcqRel);
+        let window = window_pending.swap(false, Ordering::AcqRel);
+        let result = if requested || panicked {
+            crate::delivery::guarded_delivery("urgent window flush", &mut flush_all)
+        } else if notification || window {
+            // A panicking exporter must not prevent later windows or panic drains.
+            crate::delivery::guarded_delivery("metric window flush", &mut flush_metrics)
+        } else {
+            continue;
+        };
+        succeeded &= result.is_ok();
+    }
+    // A panic can race shutdown while the registry lock is held, preventing
+    // a wakeup from being queued. Drain that request before exiting anyway.
+    let requested = urgent.swap(false, Ordering::AcqRel);
+    let panicked = panic_pending.swap(false, Ordering::AcqRel);
+    let window = window_pending.swap(false, Ordering::AcqRel);
+    if requested || panicked {
+        succeeded &= crate::delivery::guarded_delivery("final urgent window flush", &mut flush_all).is_ok();
+    } else if window {
+        succeeded &= crate::delivery::guarded_delivery("final metric window flush", &mut flush_metrics).is_ok();
+    }
+    succeeded
+}
+
 impl Drop for Runtime {
     fn drop(&mut self) {
         if self.active {
@@ -143,20 +206,226 @@ impl Drop for Runtime {
     }
 }
 
+fn drain_windows(worker: Option<WindowExporter>) -> bool {
+    match worker {
+        Some(WindowExporter { sender, worker, .. }) => {
+            drop(sender);
+            worker.join().unwrap_or(false)
+        }
+        None => true,
+    }
+}
+
 fn shutdown_providers(timeout: Duration) -> bool {
     let Some(app) = application() else {
         return true;
     };
-    if let Ok(mut mailbox) = WINDOW_EXPORT.lock() {
-        mailbox.take();
-    }
-    let (sender, receiver) = mpsc::channel();
+    drain_with_timeout_by(
+        || WINDOW_EXPORT.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).take(),
+        timeout,
+        move || app.shutdown().is_ok(),
+    )
+}
+
+#[cfg(test)]
+fn drain_with_timeout(
+    worker: Option<WindowExporter>,
+    timeout: Duration,
+    shutdown: impl FnOnce() -> bool + Send + 'static,
+) -> bool {
+    drain_with_timeout_by(move || worker, timeout, shutdown)
+}
+
+fn drain_with_timeout_by(
+    take_worker: impl FnOnce() -> Option<WindowExporter> + Send + 'static,
+    timeout: Duration,
+    shutdown: impl FnOnce() -> bool + Send + 'static,
+) -> bool {
+    let (sender_result, receiver) = mpsc::channel();
     let shutdown = std::thread::Builder::new()
         .name("otel-shutdown".into())
         .spawn(move || {
-            let _ = sender.send(app.shutdown());
+            let worker_ok = drain_windows(take_worker());
+            let providers_ok = shutdown();
+            let _ = sender_result.send(worker_ok && providers_ok);
         });
-    shutdown.is_ok() && matches!(receiver.recv_timeout(timeout), Ok(Ok(())))
+    shutdown.is_ok() && matches!(receiver.recv_timeout(timeout), Ok(true))
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn shutdown_flushes_window_without_a_queued_notification() {
+        let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+        drop(sender);
+        let window = AtomicBool::new(true);
+        let mut flushes = 0;
+        assert!(run_window_worker(receiver, &AtomicBool::new(false), &AtomicBool::new(false), &window,
+            || Ok(()), || { flushes += 1; Ok(()) }));
+        assert_eq!(flushes, 1);
+        assert!(!window.load(Ordering::Acquire));
+    }
+    use super::*;
+
+    #[test]
+    fn shutdown_flushes_panic_even_without_a_queued_wakeup() {
+        let (sender, receiver) = mpsc::sync_channel(1);
+        drop(sender);
+        let urgent = AtomicBool::new(false);
+        let panic_pending = AtomicBool::new(true);
+        let mut flushes = 0;
+        assert!(run_window_worker(receiver, &urgent, &panic_pending, &AtomicBool::new(false), || {
+            flushes += 1;
+            Ok(())
+        }, || Ok(())));
+        assert_eq!(flushes, 1);
+        assert!(!panic_pending.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn panic_without_notification_is_flushed_while_worker_is_running() {
+        let (sender, receiver) = mpsc::sync_channel(1);
+        let (flushed, done) = mpsc::sync_channel(1);
+        let pending = Arc::new(AtomicBool::new(false));
+        let worker_pending = Arc::clone(&pending);
+        let worker = std::thread::spawn(move || {
+            run_window_worker(receiver, &AtomicBool::new(false), &worker_pending, &AtomicBool::new(false), || {
+                flushed.try_send(()).unwrap();
+                Ok(())
+            }, || Ok(()))
+        });
+        pending.store(true, Ordering::Release);
+        assert!(done.recv_timeout(Duration::from_secs(1)).is_ok());
+        drop(sender);
+        assert!(worker.join().unwrap());
+    }
+
+    #[test]
+    fn window_worker_survives_a_panicking_metrics_flush() {
+        let (send, receive) = mpsc::channel();
+        let (completed, results) = mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let urgent = AtomicBool::new(false);
+            let mut calls = 0;
+            run_window_worker(receive, &urgent, &AtomicBool::new(false), &AtomicBool::new(false), || Ok(()), || {
+                calls += 1;
+                if calls == 1 {
+                    panic!("metric exporter fixture");
+                }
+                completed.send(calls).unwrap();
+                Ok(())
+            })
+        });
+        send.send(()).unwrap();
+        send.send(()).unwrap();
+        drop(send);
+        assert!(!worker.join().unwrap());
+        assert_eq!(results.try_recv().unwrap(), 2);
+    }
+
+    #[test]
+    fn urgent_flush_failure_is_reported_but_does_not_stop_later_windows() {
+        let (send, receive) = mpsc::channel();
+        send.send(()).unwrap();
+        send.send(()).unwrap();
+        drop(send);
+        let urgent = AtomicBool::new(true);
+        let mut later_windows = 0;
+        let succeeded = run_window_worker(receive, &urgent, &AtomicBool::new(false), &AtomicBool::new(false), || {
+            panic!("urgent exporter fixture")
+        }, || {
+            later_windows += 1;
+            Ok(())
+        });
+        assert!(!succeeded);
+        assert_eq!(later_windows, 1);
+    }
+
+    #[test]
+    fn shutdown_drains_pending_window_before_worker_exits() {
+        let (sender, receiver) = mpsc::sync_channel(1);
+        let (done, finished) = mpsc::channel();
+        sender.try_send(()).unwrap();
+        let worker = std::thread::spawn(move || {
+            let mut count = 0;
+            while receiver.recv().is_ok() {
+                count += 1;
+            }
+            done.send(count).unwrap();
+            true
+        });
+        assert!(drain_windows(Some(WindowExporter {
+            sender,
+            worker,
+            urgent: Arc::new(AtomicBool::new(false))
+        })));
+        assert_eq!(finished.try_recv().unwrap(), 1);
+    }
+
+    #[test]
+    fn shutdown_reports_a_panicked_window_worker() {
+        let (sender, _receiver) = mpsc::sync_channel(1);
+        let worker = std::thread::spawn(|| panic!("fixture worker failure"));
+        assert!(!drain_windows(Some(WindowExporter {
+            sender,
+            worker,
+            urgent: Arc::new(AtomicBool::new(false))
+        })));
+    }
+
+    #[test]
+    fn timeout_does_not_cancel_the_worker_or_provider_drain() {
+        let (sender, receiver) = mpsc::sync_channel(1);
+        let (started, worker_started) = mpsc::channel();
+        let (resume, worker_resume) = mpsc::channel();
+        let (shutdown_done, completed) = mpsc::channel();
+        sender.try_send(()).unwrap();
+        let worker = std::thread::spawn(move || {
+            receiver.recv().unwrap();
+            started.send(()).unwrap();
+            worker_resume.recv().unwrap();
+            true
+        });
+        worker_started.recv_timeout(Duration::from_secs(1)).unwrap();
+        assert!(!drain_with_timeout(
+            Some(WindowExporter {
+                sender,
+                worker,
+                urgent: Arc::new(AtomicBool::new(false))
+            }),
+            Duration::ZERO,
+            move || shutdown_done.send(()).is_ok(),
+        ));
+        resume.send(()).unwrap();
+        completed.recv_timeout(Duration::from_secs(1)).unwrap();
+    }
+
+    #[test]
+    fn timeout_includes_waiting_for_worker_registry() {
+        let registry = Arc::new(Mutex::new(()));
+        let guard = registry.lock().unwrap();
+        let coordinator_registry = Arc::clone(&registry);
+        let (done, completed) = mpsc::channel();
+        assert!(!drain_with_timeout_by(
+            move || { drop(coordinator_registry.lock().unwrap()); None },
+            Duration::ZERO,
+            move || done.send(()).is_ok(),
+        ));
+        assert!(completed.try_recv().is_err());
+        drop(guard);
+        completed.recv_timeout(Duration::from_secs(1)).unwrap();
+    }
+
+    #[test]
+    fn panic_request_upgrades_a_queued_window_without_blocking() {
+        let (sender, receiver) = mpsc::sync_channel(1);
+        let urgent = Arc::new(AtomicBool::new(false));
+        sender.try_send(()).unwrap();
+        mark_urgent(&sender, &urgent);
+        assert!(urgent.swap(false, Ordering::AcqRel));
+        assert!(receiver.try_recv().is_ok());
+        assert!(receiver.try_recv().is_err());
+    }
 }
 
 /// Access the providers registered by the process runtime.
@@ -217,11 +486,28 @@ pub fn meter(scope: &'static str) -> Option<Meter> {
 /// Request a collection on the background worker after recording a metric window.
 /// A pending notification coalesces requests while the collector is busy.
 pub fn export_completed_windows() {
+    WINDOW_FLUSH_PENDING.store(true, Ordering::Release);
     if let Ok(mailbox) = WINDOW_EXPORT.try_lock() {
-        if let Some(sender) = mailbox.as_ref() {
-            let _ = sender.try_send(());
+        if let Some(worker) = mailbox.as_ref() {
+            let _ = worker.sender.try_send(());
         }
     }
+}
+
+// A panic must never wait for the exporter or a contended registry lock. The
+// atomic flag upgrades an already queued metric flush to a full drain.
+fn request_panic_flush() {
+    PANIC_FLUSH_PENDING.store(true, Ordering::Release);
+    if let Ok(mailbox) = WINDOW_EXPORT.try_lock() {
+        if let Some(worker) = mailbox.as_ref() {
+            mark_urgent(&worker.sender, &worker.urgent);
+        }
+    }
+}
+
+fn mark_urgent(sender: &mpsc::SyncSender<()>, urgent: &AtomicBool) {
+    urgent.store(true, Ordering::Release);
+    let _ = sender.try_send(());
 }
 
 /// A source-named operation with explicit parentage. Dropping an unfinished
