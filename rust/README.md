@@ -204,9 +204,11 @@ For rare failure paths, `FlushWorker::new(&app)` starts a dedicated worker with
 a one-request queue. `request()` never waits for an exporter; `try_request()`
 also reports `Queued`, `Coalesced`, or `Stopped`. A coalesced notification means
 there is already a request waiting, not that a specific record was exported.
-For a lock-free notification from many producers, clone `worker.signal()` and
-call `signal.request()`. Its atomic flag coalesces requests and the worker checks
-it within 50 ms. The signal does not keep the worker alive or confirm export.
+For a nonblocking notification from many producers, clone `worker.signal()` and
+call `signal.request()`. An atomic flag coalesces requests; a nonblocking channel
+wake prompts the worker immediately. If attachment is busy or no wake can be
+queued, the worker checks the flag within 50 ms. The signal does not keep the
+worker alive or confirm export.
 To reuse a signal after a restart, finish the old worker before attaching the
 signal to the replacement with `FlushWorker::with_signal`.
 When `install_panic_flush_hook` is installed, an `Operation` requests another

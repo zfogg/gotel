@@ -3,7 +3,7 @@ use opentelemetry_sdk::error::{OTelSdkError, OTelSdkResult};
 use std::{
     cell::Cell,
     panic::{AssertUnwindSafe, catch_unwind},
-    sync::{Arc, Mutex, OnceLock, atomic::{AtomicBool, Ordering}, mpsc::{self, Receiver, RecvTimeoutError, TryRecvError, TrySendError}},
+    sync::{Arc, Mutex, OnceLock, RwLock, atomic::{AtomicBool, Ordering}, mpsc::{self, Receiver, RecvTimeoutError, TryRecvError, TrySendError}},
     thread,
     time::Duration,
 };
@@ -188,23 +188,35 @@ pub struct Flush {
 pub struct FlushWorker {
     sender: Option<mpsc::SyncSender<()>>,
     worker: Option<thread::JoinHandle<OTelSdkResult>>,
-    urgent: Arc<AtomicBool>,
+    signal: FlushSignal,
+    token: Arc<()>,
 }
 
-/// Cloneable, lock-free flush notification for producer and panic paths.
+type WakeSlot = Arc<RwLock<Option<(Arc<()>, mpsc::SyncSender<()>)>>>;
+
+/// Cloneable, nonblocking flush notification for producer and panic paths.
 /// Stop producers before finishing the worker. This handle does not keep the
 /// worker alive; a request while no worker is attached remains pending until a
 /// replacement is attached, and is lost if no replacement ever starts.
 #[derive(Clone, Default)]
 pub struct FlushSignal {
     urgent: Arc<AtomicBool>,
+    wake: WakeSlot,
 }
 
 impl FlushSignal {
     /// Request a flush without waiting. Returns true when this request sets a
     /// previously clear flag; false means another request is already pending.
     pub fn request(&self) -> bool {
-        !self.urgent.swap(true, Ordering::AcqRel)
+        let first = !self.urgent.swap(true, Ordering::AcqRel);
+        if first {
+            // Panic and producer paths never wait for attachment or export.
+            // A missed wake remains visible to the worker's periodic check.
+            if let Ok(slot) = self.wake.try_read() {
+                if let Some((_, sender)) = slot.as_ref() { let _ = sender.try_send(()); }
+            }
+        }
+        first
     }
 }
 
@@ -227,7 +239,20 @@ impl FlushWorker {
     /// Attach a reusable signal to this worker. The same signal may be used
     /// for a replacement worker after the previous worker has finished.
     pub fn with_signal(app: &Application, signal: &FlushSignal) -> std::io::Result<Self> {
-        Self::with_request_flag(app, Arc::clone(&signal.urgent))
+        let app = app.background_copy();
+        let (sender, receiver) = mpsc::sync_channel(1);
+        let urgent = Arc::clone(&signal.urgent);
+        let worker = thread::Builder::new()
+            .name("gotel-failure-flush".into())
+            .spawn(move || run_flush_worker(receiver, &urgent, || app.force_flush()))?;
+        let token = Arc::new(());
+        {
+            let mut slot = signal.wake.write().unwrap_or_else(|poisoned| poisoned.into_inner());
+            *slot = Some((Arc::clone(&token), sender.clone()));
+        }
+        // A panic can arrive before attachment. Wake the new worker if so.
+        if signal.urgent.load(Ordering::Acquire) { let _ = sender.try_send(()); }
+        Ok(Self { sender: Some(sender), worker: Some(worker), signal: signal.clone(), token })
     }
 
     /// Share a coalescing flag with panic hooks or other nonblocking producers.
@@ -235,22 +260,19 @@ impl FlushWorker {
     /// channel; an idle worker checks it within 50 ms. Stop producers before
     /// finishing the worker so no request arrives after its final drain.
     pub fn with_request_flag(app: &Application, urgent: Arc<AtomicBool>) -> std::io::Result<Self> {
-        let app = app.background_copy();
-        let (sender, receiver) = mpsc::sync_channel(1);
-        let worker_urgent = Arc::clone(&urgent);
-        let worker = thread::Builder::new()
-            .name("gotel-failure-flush".into())
-            .spawn(move || run_flush_worker(receiver, &worker_urgent, || app.force_flush()))?;
-        Ok(Self {
-            sender: Some(sender),
-            worker: Some(worker),
-            urgent,
-        })
+        Self::with_signal(app, &FlushSignal { urgent, ..FlushSignal::default() })
     }
 
-    /// Obtain a cloneable signal for lock-free, coalesced flush requests.
+    /// Obtain a cloneable, nonblocking signal for coalesced flush requests.
     pub fn signal(&self) -> FlushSignal {
-        FlushSignal { urgent: Arc::clone(&self.urgent) }
+        self.signal.clone()
+    }
+
+    fn detach(&self) {
+        let mut slot = self.signal.wake.write().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if slot.as_ref().is_some_and(|(token, _)| Arc::ptr_eq(token, &self.token)) {
+            *slot = None;
+        }
     }
 
     /// Enqueue or coalesce a request without blocking the caller.
@@ -273,6 +295,7 @@ impl FlushWorker {
 
     /// Close the queue and wait for queued flushes on the calling thread.
     pub fn finish(mut self) -> OTelSdkResult {
+        self.detach();
         drop(self.sender.take());
         self.worker
             .take()
@@ -301,6 +324,14 @@ impl FlushWorker {
             let _ = report.send(worker.finish());
         })?;
         Ok(Flush { done })
+    }
+}
+
+impl Drop for FlushWorker {
+    fn drop(&mut self) {
+        // Release the signal's sender so dropping an unfinished worker cannot
+        // keep its background receiver alive indefinitely.
+        self.detach();
     }
 }
 
@@ -873,7 +904,8 @@ mod tests {
         let worker = FlushWorker {
             sender: Some(sender),
             worker: None,
-            urgent: Arc::new(AtomicBool::new(false)),
+            signal: FlushSignal::default(),
+            token: Arc::new(()),
         };
         assert_eq!(worker.try_request(), FlushRequest::Queued);
         assert_eq!(worker.try_request(), FlushRequest::Coalesced);
@@ -894,8 +926,41 @@ mod tests {
     }
 
     #[test]
+    fn flush_signal_wakes_attached_worker_without_waiting_for_poll() {
+        let signal = FlushSignal::default();
+        let (sender, receiver) = mpsc::sync_channel(1);
+        let token = Arc::new(());
+        *signal.wake.write().unwrap() = Some((token, sender));
+        assert!(signal.request());
+        assert_eq!(receiver.try_recv(), Ok(()));
+        assert!(!signal.request());
+        assert!(receiver.try_recv().is_err());
+    }
+
+    #[test]
+    fn flush_signal_never_waits_for_busy_attachment() {
+        let signal = FlushSignal::default();
+        let guard = signal.wake.write().unwrap();
+        assert!(signal.request());
+        assert!(signal.urgent.load(Ordering::Acquire));
+        drop(guard);
+    }
+
+    #[test]
+    fn old_worker_cannot_detach_a_replacement_signal() {
+        let signal = FlushSignal::default();
+        let (old_sender, _old_receiver) = mpsc::sync_channel(1);
+        let old = FlushWorker { sender: Some(old_sender), worker: None, signal: signal.clone(), token: Arc::new(()) };
+        let (sender, receiver) = mpsc::sync_channel(1);
+        *signal.wake.write().unwrap() = Some((Arc::new(()), sender));
+        drop(old);
+        assert!(signal.request());
+        assert_eq!(receiver.try_recv(), Ok(()));
+    }
+
+    #[test]
     fn concurrent_flush_signals_share_one_pending_request() {
-        let signal = FlushSignal { urgent: Arc::new(AtomicBool::new(false)) };
+        let signal = FlushSignal { urgent: Arc::new(AtomicBool::new(false)), ..FlushSignal::default() };
         let first = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         std::thread::scope(|scope| {
             for _ in 0..8 {
