@@ -54,16 +54,22 @@ pub(crate) fn join_or_deliver<'scope>(
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FlushMessage {
+    Direct,
+    Wake,
+}
+
 fn run_flush_worker(
-    receiver: Receiver<()>,
+    receiver: Receiver<FlushMessage>,
     urgent: &AtomicBool,
     mut flush: impl FnMut() -> OTelSdkResult,
 ) -> OTelSdkResult {
     let mut result = Ok(());
     loop {
         let notification = match receiver.recv_timeout(Duration::from_millis(50)) {
-            Ok(()) => true,
-            Err(RecvTimeoutError::Timeout) => false,
+            Ok(FlushMessage::Direct) => true,
+            Ok(FlushMessage::Wake) | Err(RecvTimeoutError::Timeout) => false,
             Err(RecvTimeoutError::Disconnected) => break,
         };
         let pending = urgent.swap(false, Ordering::AcqRel);
@@ -186,13 +192,13 @@ pub struct Flush {
 /// Requesting a flush never waits for the worker or exporter. Stop producers,
 /// then call `finish` on a thread allowed to wait before provider shutdown.
 pub struct FlushWorker {
-    sender: Option<mpsc::SyncSender<()>>,
+    sender: Option<mpsc::SyncSender<FlushMessage>>,
     worker: Option<thread::JoinHandle<OTelSdkResult>>,
     signal: FlushSignal,
     token: Arc<()>,
 }
 
-type WakeSlot = Arc<RwLock<Option<(Arc<()>, mpsc::SyncSender<()>)>>>;
+type WakeSlot = Arc<RwLock<Option<(Arc<()>, mpsc::SyncSender<FlushMessage>)>>>;
 
 /// Cloneable, nonblocking flush notification for producer and panic paths.
 /// Stop producers before finishing the worker. This handle does not keep the
@@ -218,7 +224,7 @@ impl FlushSignal {
             // Panic and producer paths never wait for attachment or export.
             // A missed wake remains visible to the worker's periodic check.
             if let Ok(slot) = self.wake.try_read() {
-                if let Some((_, sender)) = slot.as_ref() { let _ = sender.try_send(()); }
+                if let Some((_, sender)) = slot.as_ref() { let _ = sender.try_send(FlushMessage::Wake); }
             }
         }
         first
@@ -256,7 +262,7 @@ impl FlushWorker {
             *slot = Some((Arc::clone(&token), sender.clone()));
         }
         // A panic can arrive before attachment. Wake the new worker if so.
-        if signal.urgent.load(Ordering::Acquire) { let _ = sender.try_send(()); }
+        if signal.urgent.load(Ordering::Acquire) { let _ = sender.try_send(FlushMessage::Wake); }
         Ok(Self { sender: Some(sender), worker: Some(worker), signal: signal.clone(), token })
     }
 
@@ -291,10 +297,15 @@ impl FlushWorker {
         let Some(sender) = &self.sender else {
             return FlushRequest::Stopped;
         };
-        match sender.try_send(()) {
+        match sender.try_send(FlushMessage::Direct) {
             Ok(()) => FlushRequest::Queued,
-            Err(TrySendError::Full(())) => FlushRequest::Coalesced,
-            Err(TrySendError::Disconnected(())) => FlushRequest::Stopped,
+            Err(TrySendError::Full(_)) => {
+                // The queued message can be a stale wake. A flag ensures this
+                // explicit request is not lost even if that wake is consumed.
+                self.signal.request();
+                FlushRequest::Coalesced
+            },
+            Err(TrySendError::Disconnected(_)) => FlushRequest::Stopped,
         }
     }
 
@@ -682,12 +693,32 @@ mod tests {
                 Ok(())
             })
         });
-        send.send(()).unwrap();
+        send.send(FlushMessage::Direct).unwrap();
         assert_eq!(seen.recv_timeout(Duration::from_secs(1)).unwrap(), 1);
-        send.send(()).unwrap();
+        send.send(FlushMessage::Direct).unwrap();
         assert_eq!(seen.recv_timeout(Duration::from_secs(1)).unwrap(), 2);
         drop(send);
         assert!(worker.join().unwrap().is_err());
+    }
+
+    #[test]
+    fn stale_wake_does_not_flush_and_coalesced_direct_is_preserved() {
+        let (sender, receiver) = mpsc::sync_channel(1);
+        sender.try_send(FlushMessage::Wake).unwrap();
+        drop(sender);
+        let mut calls = 0;
+        run_flush_worker(receiver, &AtomicBool::new(false), || { calls += 1; Ok(()) }).unwrap();
+        assert_eq!(calls, 0);
+
+        let (sender, receiver) = mpsc::sync_channel(1);
+        sender.try_send(FlushMessage::Wake).unwrap();
+        let signal = FlushSignal::default();
+        let urgent = Arc::clone(&signal.urgent);
+        let worker = FlushWorker { sender: Some(sender), worker: None, signal, token: Arc::new(()) };
+        assert_eq!(worker.try_request(), FlushRequest::Coalesced);
+        drop(worker);
+        run_flush_worker(receiver, &urgent, || { calls += 1; Ok(()) }).unwrap();
+        assert_eq!(calls, 1);
     }
 
     #[test]
@@ -736,7 +767,7 @@ mod tests {
                 Ok(())
             })
         });
-        sender.send(()).unwrap();
+        sender.send(FlushMessage::Direct).unwrap();
         assert_eq!(observed.recv_timeout(Duration::from_secs(1)).unwrap(), 1);
         pending.store(true, Ordering::Release);
         drop(sender);
@@ -914,7 +945,7 @@ mod tests {
         };
         assert_eq!(worker.try_request(), FlushRequest::Queued);
         assert_eq!(worker.try_request(), FlushRequest::Coalesced);
-        assert_eq!(receiver.try_recv(), Ok(()));
+        assert_eq!(receiver.try_recv(), Ok(FlushMessage::Direct));
         drop(receiver);
         assert_eq!(worker.try_request(), FlushRequest::Stopped);
     }
@@ -937,7 +968,7 @@ mod tests {
         let token = Arc::new(());
         *signal.wake.write().unwrap() = Some((token, sender));
         assert!(signal.request());
-        assert_eq!(receiver.try_recv(), Ok(()));
+        assert_eq!(receiver.try_recv(), Ok(FlushMessage::Wake));
         assert!(!signal.request());
         assert!(receiver.try_recv().is_err());
     }
@@ -960,7 +991,7 @@ mod tests {
         *signal.wake.write().unwrap() = Some((Arc::new(()), sender));
         drop(old);
         assert!(signal.request());
-        assert_eq!(receiver.try_recv(), Ok(()));
+        assert_eq!(receiver.try_recv(), Ok(FlushMessage::Wake));
     }
 
     #[test]
