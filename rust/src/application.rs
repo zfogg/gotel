@@ -329,8 +329,16 @@ impl Application {
     /// Start draining owned providers on a coordinator thread. Stop producers
     /// before calling this method, including operations using cloned providers.
     /// Waiting is optional and can have a deadline independent of the exporter.
+    /// On spawn failure this compatibility method drops the owned application;
+    /// use `try_begin_shutdown` to recover it and retry.
     pub fn begin_shutdown(self) -> std::io::Result<Shutdown> {
         Shutdown::start(self)
+    }
+
+    /// Start a drain without waiting, returning the application on thread
+    /// creation failure. Stop producers before starting either drain method.
+    pub fn try_begin_shutdown(self) -> Result<Shutdown, crate::ShutdownStartError> {
+        Shutdown::try_start(self)
     }
 }
 

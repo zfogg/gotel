@@ -3,7 +3,7 @@ use opentelemetry_sdk::error::{OTelSdkError, OTelSdkResult};
 use std::{
     cell::Cell,
     panic::{AssertUnwindSafe, catch_unwind},
-    sync::{Arc, OnceLock, atomic::{AtomicBool, Ordering}, mpsc::{self, Receiver, RecvTimeoutError, TryRecvError, TrySendError}},
+    sync::{Arc, Mutex, OnceLock, atomic::{AtomicBool, Ordering}, mpsc::{self, Receiver, RecvTimeoutError, TryRecvError, TrySendError}},
     thread,
     time::Duration,
 };
@@ -83,6 +83,36 @@ fn run_flush_worker(
 /// alive until it completes if the buffered records are needed.
 pub struct Shutdown {
     done: Receiver<OTelSdkResult>,
+}
+
+/// A coordinator could not be started. The application remains owned by this
+/// error so the caller can retry or perform a synchronous control-thread drain.
+pub struct ShutdownStartError {
+    error: std::io::Error,
+    application: Application,
+}
+
+impl ShutdownStartError {
+    /// Recover the original spawn error and the still-owned providers.
+    pub fn into_parts(self) -> (std::io::Error, Application) {
+        (self.error, self.application)
+    }
+}
+
+impl std::fmt::Debug for ShutdownStartError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ShutdownStartError").field("error", &self.error).finish_non_exhaustive()
+    }
+}
+
+impl std::fmt::Display for ShutdownStartError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "could not start telemetry shutdown: {}", self.error)
+    }
+}
+
+impl std::error::Error for ShutdownStartError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> { Some(&self.error) }
 }
 
 /// A pending flush of an application's owned providers.
@@ -287,13 +317,36 @@ impl Flush {
 
 impl Shutdown {
     pub(crate) fn start(app: Application) -> std::io::Result<Self> {
+        Self::try_start(app).map_err(|failure| failure.into_parts().0)
+    }
+
+    pub(crate) fn try_start(app: Application) -> Result<Self, ShutdownStartError> {
+        Self::try_start_with(app, |task| {
+            thread::Builder::new().name("gotel-shutdown".into())
+                .spawn(task).map(|_| ())
+        })
+    }
+
+    fn try_start_with(
+        app: Application,
+        spawn: impl FnOnce(Box<dyn FnOnce() + Send>) -> std::io::Result<()>,
+    ) -> Result<Self, ShutdownStartError> {
         let (report, done) = mpsc::sync_channel(1);
-        thread::Builder::new()
-            .name("gotel-shutdown".into())
-            .spawn(move || {
-                let _ = report.send(guarded_delivery("shutdown coordinator", || app.shutdown()));
-            })?;
-        Ok(Self { done })
+        let retained = Arc::new(Mutex::new(Some(app)));
+        let worker_slot = Arc::clone(&retained);
+        let task = Box::new(move || {
+            let app = worker_slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+                .take().expect("shutdown application is owned by one worker");
+            let _ = report.send(guarded_delivery("shutdown coordinator", || app.shutdown()));
+        });
+        match spawn(task) {
+            Ok(()) => Ok(Self { done }),
+            Err(error) => {
+                let application = retained.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .take().expect("failed worker spawn retains its application");
+                Err(ShutdownStartError { error, application })
+            }
+        }
     }
 
     /// Wait at most the supplied duration. A timeout leaves the drain in progress
@@ -448,6 +501,26 @@ mod tests {
         trace::{SdkTracerProvider, SpanData, SpanProcessor},
     };
     use std::sync::Mutex;
+
+    #[test]
+    fn failed_shutdown_spawn_returns_application_for_retry() {
+        let app = Application::with_providers(
+            "recoverable-shutdown",
+            SdkTracerProvider::builder().build(),
+            SdkMeterProvider::default(),
+            SdkLoggerProvider::default(),
+        ).unwrap();
+        let failure = match Shutdown::try_start_with(app, |task| {
+            drop(task);
+            Err(std::io::Error::other("thread creation fixture"))
+        }) {
+            Ok(_) => panic!("failed spawn unexpectedly started"),
+            Err(failure) => failure,
+        };
+        let (error, app) = failure.into_parts();
+        assert_eq!(error.kind(), std::io::ErrorKind::Other);
+        app.try_begin_shutdown().unwrap().wait(Duration::from_secs(1)).unwrap();
+    }
 
     #[test]
     fn flush_worker_continues_after_exporter_panic() {
