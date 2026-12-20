@@ -208,6 +208,7 @@ type WakeSlot = Arc<RwLock<Option<(Arc<()>, mpsc::SyncSender<FlushMessage>)>>>;
 pub struct FlushSignal {
     urgent: Arc<AtomicBool>,
     wake: WakeSlot,
+    attached: Arc<AtomicBool>,
 }
 
 impl FlushSignal {
@@ -250,12 +251,30 @@ impl FlushWorker {
     /// Attach a reusable signal to this worker. The same signal may be used
     /// for a replacement worker after the previous worker has finished.
     pub fn with_signal(app: &Application, signal: &FlushSignal) -> std::io::Result<Self> {
+        if signal.attached.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).is_err() {
+            return Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, "flush signal already has a worker"));
+        }
         let app = app.background_copy();
         let (sender, receiver) = mpsc::sync_channel(1);
         let urgent = Arc::clone(&signal.urgent);
+        let attached = Arc::clone(&signal.attached);
         let worker = thread::Builder::new()
             .name("gotel-failure-flush".into())
-            .spawn(move || run_flush_worker(receiver, &urgent, || app.force_flush()))?;
+            .spawn(move || {
+                struct Attachment(Arc<AtomicBool>);
+                impl Drop for Attachment {
+                    fn drop(&mut self) { self.0.store(false, Ordering::Release); }
+                }
+                let _attachment = Attachment(attached);
+                run_flush_worker(receiver, &urgent, || app.force_flush())
+            });
+        let worker = match worker {
+            Ok(worker) => worker,
+            Err(error) => {
+                signal.attached.store(false, Ordering::Release);
+                return Err(error);
+            }
+        };
         let token = Arc::new(());
         {
             let mut slot = signal.wake.write().unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -1039,6 +1058,23 @@ mod tests {
             assert!(observed.try_recv().is_ok());
         }
         assert!(observed.try_recv().is_err());
+    }
+
+    #[test]
+    fn flush_signal_rejects_simultaneous_workers() {
+        let app = Application::with_providers(
+            "signal-exclusive", SdkTracerProvider::builder().build(),
+            SdkMeterProvider::default(), SdkLoggerProvider::builder().build(),
+        ).unwrap();
+        let signal = FlushSignal::default();
+        let worker = FlushWorker::with_signal(&app, &signal).unwrap();
+        let error = match FlushWorker::with_signal(&app, &signal) {
+            Ok(_) => panic!("second worker accepted"),
+            Err(error) => error,
+        };
+        assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists);
+        worker.finish().unwrap();
+        FlushWorker::with_signal(&app, &signal).unwrap().finish().unwrap();
     }
 
     #[test]
