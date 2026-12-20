@@ -14,10 +14,18 @@ thread_local! {
 
 static PANIC_NOTIFICATION: OnceLock<fn()> = OnceLock::new();
 
+// Panic hooks may run during thread-local teardown. Accessing a destroyed
+// LocalKey with `with` would panic again from inside the hook and abort the
+// process. In that case skip the best-effort notification: delivery may no
+// longer have a usable reentrancy guard on this thread.
+fn may_notify_after_panic() -> bool {
+    FLUSHING.try_with(|state| !state.get()).unwrap_or(false)
+}
+
 // The hook runs before unwinding. Operations request another coalesced flush
 // after ending their span so an early hook-triggered flush cannot miss it.
 pub(crate) fn notify_after_unwind() {
-    if !FLUSHING.with(Cell::get) {
+    if may_notify_after_panic() {
         if let Some(notify) = PANIC_NOTIFICATION.get() { notify(); }
     }
 }
@@ -381,7 +389,7 @@ pub fn install_panic_flush_hook(notify: fn()) {
     let _ = PANIC_NOTIFICATION.set(notify);
     let previous = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
-        if !FLUSHING.with(Cell::get) {
+        if may_notify_after_panic() {
             notify();
         }
         previous(info);
@@ -579,6 +587,17 @@ impl DeliveryConfig {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn panic_notification_is_suppressed_during_delivery() {
+        use super::*;
+        assert!(may_notify_after_panic());
+        guarded_delivery("fixture", || {
+            assert!(!may_notify_after_panic());
+            Ok(())
+        }).unwrap();
+        assert!(may_notify_after_panic());
+    }
+
     #[test]
     fn failed_signal_worker_spawn_runs_fallback_on_control_thread() {
         use super::*;
