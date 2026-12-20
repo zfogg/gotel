@@ -645,6 +645,51 @@ mod tests {
     }
 
     #[test]
+    fn metric_shutdown_drains_producer_admitted_before_close() {
+        use opentelemetry_sdk::metrics::{
+            data::{AggregatedMetrics, MetricData},
+            InMemoryMetricExporter, PeriodicReader,
+        };
+        let exporter = InMemoryMetricExporter::default();
+        let provider = SdkMeterProvider::builder()
+            .with_reader(PeriodicReader::builder(exporter.clone()).build())
+            .build();
+        let meter = provider.meter("fixture");
+        let (metrics, worker) =
+            OperationMetrics::buffered(&meter, "fixture.count", "fixture.duration", Default::default())
+                .unwrap();
+        let queue = Arc::clone(metrics.buffered.as_ref().unwrap());
+
+        // Model a producer paused immediately after admission. Closing the
+        // queue must wait for it even if the queue was empty at that moment.
+        let permit = queue.tracker.try_acquire().unwrap();
+        let drain = worker.begin_finish().unwrap();
+        assert!(queue.tracker.try_acquire().is_none());
+        assert!(queue.records.push(MetricObservation {
+            seconds: 1.0,
+            labels: Vec::new().into_boxed_slice(),
+            flush_after: false,
+        }).is_ok());
+        queue.accepted.fetch_add(1, Ordering::Relaxed);
+        queue.wake();
+        drop(permit);
+
+        assert_eq!(drain.wait(Duration::from_secs(1)).unwrap().accepted, 1);
+        provider.force_flush().unwrap();
+        let total: u64 = exporter.get_finished_metrics().unwrap().iter()
+            .flat_map(|batch| batch.scope_metrics())
+            .flat_map(|scope| scope.metrics())
+            .filter(|metric| metric.name() == "fixture.count")
+            .filter_map(|metric| match metric.data() {
+                AggregatedMetrics::U64(MetricData::Sum(sum)) =>
+                    Some(sum.data_points().map(|point| point.value()).sum::<u64>()),
+                _ => None,
+            })
+            .sum();
+        assert_eq!(total, 1);
+    }
+
+    #[test]
     fn metric_queue_drops_full_closed_and_oversized_observations() {
         let limits = OperationMetricBufferConfig {
             queue_records: 1,
