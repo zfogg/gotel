@@ -1,15 +1,16 @@
 use crate::Outcome;
 use crossbeam_queue::ArrayQueue;
 use opentelemetry::{
+    Array, Context, KeyValue, Value,
     metrics::{Counter, Histogram, Meter},
     trace::TraceContextExt,
-    Array, Context, KeyValue, Value,
 };
 use std::{
     io,
     sync::{
+        Arc, OnceLock,
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
-        mpsc, Arc, OnceLock,
+        mpsc,
     },
     thread::{self, Thread},
     time::{Duration, Instant},
@@ -122,6 +123,9 @@ pub struct OperationMetrics {
 pub struct OperationMetricBufferConfig {
     /// Maximum observations retained before newly submitted observations drop.
     pub queue_records: usize,
+    /// Number of queued observations that wakes the aggregation worker.
+    /// Must be positive and no larger than `queue_records`.
+    pub batch_records: usize,
     /// Maximum attributes per observation, including the outcome attribute.
     pub max_attributes: usize,
     /// Maximum total logical attribute bytes per observation.
@@ -134,6 +138,7 @@ impl Default for OperationMetricBufferConfig {
     fn default() -> Self {
         Self {
             queue_records: 4096,
+            batch_records: 256,
             max_attributes: 16,
             max_attribute_bytes: 4096,
             interval: Duration::from_millis(100),
@@ -161,6 +166,7 @@ struct MetricQueue {
     tracker: OperationTracker,
     stopping: AtomicBool,
     notified: AtomicBool,
+    urgent: AtomicBool,
     worker: OnceLock<Thread>,
     accepted: AtomicU64,
     dropped: AtomicU64,
@@ -185,17 +191,23 @@ impl MetricQueue {
             self.dropped.fetch_add(1, Ordering::Relaxed);
             return;
         }
+        let flush_after = thread::panicking();
         let observation = MetricObservation {
             seconds,
             labels: labels.into_boxed_slice(),
-            flush_after: thread::panicking(),
+            flush_after,
         };
         if self.records.push(observation).is_err() {
             self.dropped.fetch_add(1, Ordering::Relaxed);
             return;
         }
         self.accepted.fetch_add(1, Ordering::Relaxed);
-        self.wake();
+        if flush_after {
+            self.urgent.store(true, Ordering::Release);
+        }
+        if flush_after || self.records.len() >= self.limits.batch_records {
+            self.wake();
+        }
     }
 
     fn stop(&self) {
@@ -333,7 +345,8 @@ impl OperationMetricWorker {
     /// Start the final drain without waiting on the calling thread.
     /// Wait for its result before flushing or stopping the meter provider.
     pub fn begin_finish(self) -> io::Result<OperationMetricDrain> {
-        self.try_begin_finish().map_err(|failure| failure.into_parts().0)
+        self.try_begin_finish()
+            .map_err(|failure| failure.into_parts().0)
     }
 
     /// Close admission and start a drain, returning the worker if its
@@ -380,6 +393,8 @@ impl OperationMetrics {
         limits: OperationMetricBufferConfig,
     ) -> io::Result<(Self, OperationMetricWorker)> {
         if limits.queue_records == 0
+            || limits.batch_records == 0
+            || limits.batch_records > limits.queue_records
             || limits.max_attributes == 0
             || limits.max_attribute_bytes == 0
             || limits.interval.is_zero()
@@ -403,6 +418,7 @@ impl OperationMetrics {
             tracker: OperationTracker::default(),
             stopping: AtomicBool::new(false),
             notified: AtomicBool::new(false),
+            urgent: AtomicBool::new(false),
             worker: OnceLock::new(),
             accepted: AtomicU64::new(0),
             dropped: AtomicU64::new(0),
@@ -422,12 +438,15 @@ impl OperationMetrics {
                 let deliver = |observation: MetricObservation| {
                     // An instrument panic must not strand other accepted records
                     // or replace an application panic on a producer thread.
-                    let duration_ok = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        histogram.record(observation.seconds, &observation.labels)
-                    })).is_ok();
+                    let duration_ok =
+                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            histogram.record(observation.seconds, &observation.labels)
+                        }))
+                        .is_ok();
                     let count_ok = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                         counter.add(1, &observation.labels)
-                    })).is_ok();
+                    }))
+                    .is_ok();
                     // The panic hook and Operation::drop may have requested
                     // a flush before this observation reached the SDK. A
                     // second coalesced request closes that ordering gap.
@@ -438,23 +457,21 @@ impl OperationMetrics {
                 };
                 let mut reported = OperationMetricBufferStats::default();
                 let mut last_report = Instant::now();
-                let mut report = |current| report_buffer_stats(current, &mut reported, |was_accepted, amount| {
-                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        if was_accepted { accepted.add(amount, &metric_label); }
-                        else { dropped.add(amount, &metric_label); }
-                    })).is_ok()
-                });
+                let mut report = |current| {
+                    report_buffer_stats(current, &mut reported, |was_accepted, amount| {
+                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            if was_accepted {
+                                accepted.add(amount, &metric_label);
+                            } else {
+                                dropped.add(amount, &metric_label);
+                            }
+                        }))
+                        .is_ok()
+                    })
+                };
+                let mut last_batch = Instant::now();
+                let mut urgent_drain = false;
                 loop {
-                    // Bound each drain pass so a permanently busy producer
-                    // queue cannot starve statistics or shutdown checks.
-                    for _ in 0..256 {
-                        let Some(observation) = background.records.pop() else { break; };
-                        failed |= !deliver(observation);
-                    }
-                    if last_report.elapsed() >= background.limits.interval {
-                        failed |= !report(background.stats());
-                        last_report = Instant::now();
-                    }
                     if background.stopping.load(Ordering::Acquire) {
                         background.tracker.close_and_wait();
                         while let Some(observation) = background.records.pop() {
@@ -463,9 +480,45 @@ impl OperationMetrics {
                         failed |= !report(background.stats());
                         break;
                     }
+                    urgent_drain |= background.urgent.swap(false, Ordering::AcqRel);
+                    if urgent_drain
+                        || background.records.len() >= background.limits.batch_records
+                        || last_batch.elapsed() >= background.limits.interval
+                    {
+                        // Limit each pass so continuously busy producers cannot
+                        // starve stats or shutdown. Continue immediately while a
+                        // full batch remains, and wake promptly on an unwind.
+                        for _ in 0..background.limits.batch_records {
+                            let Some(observation) = background.records.pop() else {
+                                break;
+                            };
+                            failed |= !deliver(observation);
+                        }
+                        last_batch = Instant::now();
+                        if background.records.is_empty() {
+                            urgent_drain = false;
+                        }
+                    }
+                    if last_report.elapsed() >= background.limits.interval {
+                        failed |= !report(background.stats());
+                        last_report = Instant::now();
+                    }
                     background.notified.store(false, Ordering::Release);
-                    if background.records.is_empty() {
-                        thread::park_timeout(background.limits.interval);
+                    // Recheck after clearing the wake flag: a producer that
+                    // raced with the clear either observes it or is seen here.
+                    if urgent_drain
+                        || background.stopping.load(Ordering::Acquire)
+                        || background.urgent.load(Ordering::Acquire)
+                        || background.records.len() >= background.limits.batch_records
+                    {
+                        continue;
+                    }
+                    let remaining = background
+                        .limits
+                        .interval
+                        .saturating_sub(last_batch.elapsed());
+                    if !remaining.is_zero() {
+                        thread::park_timeout(remaining);
                     }
                 }
                 if failed {
@@ -504,13 +557,19 @@ fn complete_steps(apply: impl FnOnce(), observe: impl FnOnce(), end: impl FnOnce
     use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
     let mut failure = catch_unwind(AssertUnwindSafe(apply)).err();
     if let Err(error) = catch_unwind(AssertUnwindSafe(observe)) {
-        if failure.is_none() { failure = Some(error); }
+        if failure.is_none() {
+            failure = Some(error);
+        }
     }
     if let Err(error) = catch_unwind(AssertUnwindSafe(end)) {
-        if failure.is_none() { failure = Some(error); }
+        if failure.is_none() {
+            failure = Some(error);
+        }
     }
     if let Some(error) = failure {
-        if !thread::panicking() { resume_unwind(error); }
+        if !thread::panicking() {
+            resume_unwind(error);
+        }
     }
 }
 
@@ -613,15 +672,54 @@ mod tests {
         use super::{OperationMetricBufferStats, report_buffer_stats};
         let mut reported = OperationMetricBufferStats::default();
         let mut sent = Vec::new();
-        assert!(report_buffer_stats(OperationMetricBufferStats { accepted: 4, dropped: 1 }, &mut reported,
-            |accepted, count| { sent.push((accepted, count)); true }));
-        assert!(report_buffer_stats(OperationMetricBufferStats { accepted: 4, dropped: 1 }, &mut reported,
-            |accepted, count| { sent.push((accepted, count)); true }));
-        assert!(!report_buffer_stats(OperationMetricBufferStats { accepted: 7, dropped: 3 }, &mut reported,
-            |accepted, count| { sent.push((accepted, count)); !accepted }));
-        assert!(report_buffer_stats(OperationMetricBufferStats { accepted: 8, dropped: 3 }, &mut reported,
-            |accepted, count| { sent.push((accepted, count)); true }));
-        assert_eq!(sent, [(true, 4), (false, 1), (true, 3), (false, 2), (true, 1)]);
+        assert!(report_buffer_stats(
+            OperationMetricBufferStats {
+                accepted: 4,
+                dropped: 1
+            },
+            &mut reported,
+            |accepted, count| {
+                sent.push((accepted, count));
+                true
+            }
+        ));
+        assert!(report_buffer_stats(
+            OperationMetricBufferStats {
+                accepted: 4,
+                dropped: 1
+            },
+            &mut reported,
+            |accepted, count| {
+                sent.push((accepted, count));
+                true
+            }
+        ));
+        assert!(!report_buffer_stats(
+            OperationMetricBufferStats {
+                accepted: 7,
+                dropped: 3
+            },
+            &mut reported,
+            |accepted, count| {
+                sent.push((accepted, count));
+                !accepted
+            }
+        ));
+        assert!(report_buffer_stats(
+            OperationMetricBufferStats {
+                accepted: 8,
+                dropped: 3
+            },
+            &mut reported,
+            |accepted, count| {
+                sent.push((accepted, count));
+                true
+            }
+        ));
+        assert_eq!(
+            sent,
+            [(true, 4), (false, 1), (true, 3), (false, 2), (true, 1)]
+        );
     }
 
     use super::*;
@@ -638,8 +736,8 @@ mod tests {
     #[test]
     fn buffered_metrics_drain_concurrent_producers_before_provider_flush() {
         use opentelemetry_sdk::metrics::{
-            data::{AggregatedMetrics, MetricData},
             InMemoryMetricExporter, PeriodicReader,
+            data::{AggregatedMetrics, MetricData},
         };
         let exporter = InMemoryMetricExporter::default();
         let provider = SdkMeterProvider::builder()
@@ -648,6 +746,7 @@ mod tests {
         let meter = provider.meter("fixture");
         let limits = OperationMetricBufferConfig {
             queue_records: 128,
+            batch_records: 64,
             ..Default::default()
         };
         let (metrics, worker) =
@@ -696,17 +795,21 @@ mod tests {
     #[test]
     fn metric_shutdown_drains_producer_admitted_before_close() {
         use opentelemetry_sdk::metrics::{
-            data::{AggregatedMetrics, MetricData},
             InMemoryMetricExporter, PeriodicReader,
+            data::{AggregatedMetrics, MetricData},
         };
         let exporter = InMemoryMetricExporter::default();
         let provider = SdkMeterProvider::builder()
             .with_reader(PeriodicReader::builder(exporter.clone()).build())
             .build();
         let meter = provider.meter("fixture");
-        let (metrics, worker) =
-            OperationMetrics::buffered(&meter, "fixture.count", "fixture.duration", Default::default())
-                .unwrap();
+        let (metrics, worker) = OperationMetrics::buffered(
+            &meter,
+            "fixture.count",
+            "fixture.duration",
+            Default::default(),
+        )
+        .unwrap();
         let queue = Arc::clone(metrics.buffered.as_ref().unwrap());
 
         // Model a producer paused immediately after admission. Closing the
@@ -714,24 +817,33 @@ mod tests {
         let permit = queue.tracker.try_acquire().unwrap();
         let drain = worker.begin_finish().unwrap();
         assert!(queue.tracker.try_acquire().is_none());
-        assert!(queue.records.push(MetricObservation {
-            seconds: 1.0,
-            labels: Vec::new().into_boxed_slice(),
-            flush_after: false,
-        }).is_ok());
+        assert!(
+            queue
+                .records
+                .push(MetricObservation {
+                    seconds: 1.0,
+                    labels: Vec::new().into_boxed_slice(),
+                    flush_after: false,
+                })
+                .is_ok()
+        );
         queue.accepted.fetch_add(1, Ordering::Relaxed);
         queue.wake();
         drop(permit);
 
         assert_eq!(drain.wait(Duration::from_secs(1)).unwrap().accepted, 1);
         provider.force_flush().unwrap();
-        let total: u64 = exporter.get_finished_metrics().unwrap().iter()
+        let total: u64 = exporter
+            .get_finished_metrics()
+            .unwrap()
+            .iter()
             .flat_map(|batch| batch.scope_metrics())
             .flat_map(|scope| scope.metrics())
             .filter(|metric| metric.name() == "fixture.count")
             .filter_map(|metric| match metric.data() {
-                AggregatedMetrics::U64(MetricData::Sum(sum)) =>
-                    Some(sum.data_points().map(|point| point.value()).sum::<u64>()),
+                AggregatedMetrics::U64(MetricData::Sum(sum)) => {
+                    Some(sum.data_points().map(|point| point.value()).sum::<u64>())
+                }
                 _ => None,
             })
             .sum();
@@ -742,6 +854,7 @@ mod tests {
     fn metric_queue_drops_full_closed_and_oversized_observations() {
         let limits = OperationMetricBufferConfig {
             queue_records: 1,
+            batch_records: 1,
             max_attributes: 1,
             max_attribute_bytes: 4,
             interval: Duration::from_millis(1),
@@ -751,6 +864,7 @@ mod tests {
             tracker: OperationTracker::default(),
             stopping: AtomicBool::new(false),
             notified: AtomicBool::new(false),
+            urgent: AtomicBool::new(false),
             worker: OnceLock::new(),
             accepted: AtomicU64::new(0),
             dropped: AtomicU64::new(0),
@@ -811,6 +925,7 @@ mod tests {
             tracker: OperationTracker::default(),
             stopping: AtomicBool::new(false),
             notified: AtomicBool::new(false),
+            urgent: AtomicBool::new(false),
             worker: OnceLock::new(),
             accepted: AtomicU64::new(0),
             dropped: AtomicU64::new(0),
@@ -822,6 +937,47 @@ mod tests {
             panic!("fixture");
         }));
         assert!(queue.records.pop().unwrap().flush_after);
+    }
+
+    #[test]
+    fn metric_queue_wakes_only_at_batch_threshold() {
+        let limits = OperationMetricBufferConfig {
+            queue_records: 3,
+            batch_records: 2,
+            ..Default::default()
+        };
+        let queue = MetricQueue {
+            records: ArrayQueue::new(limits.queue_records),
+            tracker: OperationTracker::default(),
+            stopping: AtomicBool::new(false),
+            notified: AtomicBool::new(false),
+            urgent: AtomicBool::new(false),
+            worker: OnceLock::new(),
+            accepted: AtomicU64::new(0),
+            dropped: AtomicU64::new(0),
+            limits,
+        };
+        queue.submit(1.0, Vec::new());
+        assert!(!queue.notified.load(Ordering::Acquire));
+        assert_eq!(queue.records.len(), 1);
+        queue.submit(1.0, Vec::new());
+        assert!(queue.notified.load(Ordering::Acquire));
+        assert_eq!(queue.records.len(), 2);
+        assert!(!queue.urgent.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn metric_buffer_rejects_invalid_batch_thresholds() {
+        let provider = SdkMeterProvider::default();
+        let meter = provider.meter("fixture");
+        for batch_records in [0, 3] {
+            let limits = OperationMetricBufferConfig {
+                queue_records: 2,
+                batch_records,
+                ..Default::default()
+            };
+            assert!(OperationMetrics::buffered(&meter, "count", "duration", limits).is_err());
+        }
     }
 
     #[test]
@@ -1002,14 +1158,15 @@ mod tests {
             SdkLoggerProvider::builder().build(),
         )
         .unwrap();
-        assert!(app
-            .tracked_operation(
+        assert!(
+            app.tracked_operation(
                 &tracker,
                 &Context::new(),
                 "invalid name",
                 SpanKind::Internal
             )
-            .is_err());
+            .is_err()
+        );
         assert_eq!(tracker.0.state.load(Ordering::Acquire) & TRACKER_COUNT, 0);
         let operation = app
             .tracked_operation(&tracker, &Context::new(), "work", SpanKind::Internal)
@@ -1017,10 +1174,11 @@ mod tests {
             .unwrap();
         operation.finish(Outcome::Success, None);
         tracker.close_and_wait();
-        assert!(app
-            .tracked_operation(&tracker, &Context::new(), "work", SpanKind::Internal)
-            .unwrap()
-            .is_none());
+        assert!(
+            app.tracked_operation(&tracker, &Context::new(), "work", SpanKind::Internal)
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[derive(Debug)]
@@ -1032,11 +1190,18 @@ mod tests {
         let calls = RefCell::new(Vec::new());
         let failure = std::panic::catch_unwind(AssertUnwindSafe(|| {
             complete_steps(
-                || { calls.borrow_mut().push("span attributes"); panic!("first failure"); },
-                || { calls.borrow_mut().push("metrics"); panic!("second failure"); },
+                || {
+                    calls.borrow_mut().push("span attributes");
+                    panic!("first failure");
+                },
+                || {
+                    calls.borrow_mut().push("metrics");
+                    panic!("second failure");
+                },
                 || calls.borrow_mut().push("span end"),
             );
-        })).expect_err("the first provider panic must propagate");
+        }))
+        .expect_err("the first provider panic must propagate");
         assert_eq!(failure.downcast_ref::<&str>(), Some(&"first failure"));
         assert_eq!(*calls.borrow(), ["span attributes", "metrics", "span end"]);
     }
