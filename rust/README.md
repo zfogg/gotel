@@ -258,6 +258,11 @@ A successful process startup installs a panic hook that chains the previous
 hook and requests a nonblocking background flush for panics on any thread.
 Operations also request a flush after ending during unwinding. This is a
 best-effort drain; stop producers and shut down normally whenever possible.
+Call `Runtime::begin_shutdown` after stopping producers to start the drain on a
+dedicated thread and retain a `ProcessShutdown` handle. `wait(timeout)` returns
+`None` while the drain continues, so callers can poll or wait again before
+exiting. `Runtime::shutdown(timeout)` remains available when only a bounded
+yes-or-no result is needed.
 
 `gotel::propagation::TraceHeaders` carries W3C trace context across application
 boundaries. `gotel::metrics::WindowGauge` publishes a pending observation once.

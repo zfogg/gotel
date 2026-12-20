@@ -5,21 +5,22 @@
 use std::{
     io,
     sync::{
+        Arc, Mutex, OnceLock,
         atomic::{AtomicBool, Ordering},
-        mpsc, Arc, Mutex, OnceLock,
+        mpsc,
     },
     time::{Duration, SystemTime},
 };
 
 use opentelemetry::{
+    Context, KeyValue,
     logs::{LoggerProvider, Severity},
     metrics::{Meter, MeterProvider},
     trace::{Link, SpanKind, Status, TraceContextExt, Tracer, TracerProvider},
-    Context, KeyValue,
 };
 
 use crate::{
-    otlp_env::EndpointDefaults, Application, ApplicationConfig, DeliveryConfig, InitError,
+    Application, ApplicationConfig, DeliveryConfig, InitError, otlp_env::EndpointDefaults,
 };
 
 mod instrumentation;
@@ -44,6 +45,34 @@ static WINDOW_FLUSH_PENDING: AtomicBool = AtomicBool::new(false);
 /// Own the registered providers for the life of a synchronous process entry point.
 pub struct Runtime {
     active: bool,
+}
+
+/// A process telemetry drain running on its dedicated shutdown thread.
+/// A timeout does not cancel the drain; retain this handle to observe it later.
+pub struct ProcessShutdown {
+    done: mpsc::Receiver<bool>,
+}
+
+impl ProcessShutdown {
+    /// Wait up to `timeout`. `None` means the same drain is still running;
+    /// `Some(false)` includes a failed drain or a panicked coordinator.
+    /// A completed result is consumed.
+    pub fn wait(&self, timeout: Duration) -> Option<bool> {
+        match self.done.recv_timeout(timeout) {
+            Ok(result) => Some(result),
+            Err(mpsc::RecvTimeoutError::Timeout) => None,
+            Err(mpsc::RecvTimeoutError::Disconnected) => Some(false),
+        }
+    }
+
+    /// Check completion without waiting. A completed result is consumed.
+    pub fn try_wait(&self) -> Option<bool> {
+        match self.done.try_recv() {
+            Ok(result) => Some(result),
+            Err(mpsc::TryRecvError::Empty) => None,
+            Err(mpsc::TryRecvError::Disconnected) => Some(false),
+        }
+    }
 }
 
 impl Runtime {
@@ -133,9 +162,14 @@ impl Runtime {
         let worker = std::thread::Builder::new()
             .name("otel-windows".into())
             .spawn(move || {
-                run_window_worker(receiver, &worker_urgent, &PANIC_FLUSH_PENDING, &WINDOW_FLUSH_PENDING, || {
-                    APPLICATION.get().map_or(Ok(()), |app| app.force_flush())
-                }, || meter.force_flush())
+                run_window_worker(
+                    receiver,
+                    &worker_urgent,
+                    &PANIC_FLUSH_PENDING,
+                    &WINDOW_FLUSH_PENDING,
+                    || APPLICATION.get().map_or(Ok(()), |app| app.force_flush()),
+                    || meter.force_flush(),
+                )
             })?;
         APPLICATION
             .set(app)
@@ -153,8 +187,38 @@ impl Runtime {
 
     /// Flush and shut down the process providers. The timeout bounds the caller's wait.
     pub fn shutdown(mut self, timeout: Duration) -> bool {
+        let pending = self.begin_shutdown();
+        // This consuming convenience method must not start a second drain in
+        // Drop after a failed spawn. Use begin_shutdown for explicit retries.
         self.active = false;
-        shutdown_providers(timeout)
+        pending
+            .ok()
+            .and_then(|pending| pending.wait(timeout))
+            .unwrap_or(false)
+    }
+
+    /// Start a nonblocking drain and retain a handle for later observation.
+    /// If the coordinator cannot be started, the runtime stays active so the
+    /// caller can retry. Stop instrumented producers before calling this.
+    pub fn begin_shutdown(&mut self) -> io::Result<ProcessShutdown> {
+        if !self.active {
+            return Err(io::Error::other(
+                "process telemetry is already shutting down",
+            ));
+        }
+        let app =
+            application().ok_or_else(|| io::Error::other("process telemetry is unavailable"))?;
+        let pending = start_drain(
+            || {
+                WINDOW_EXPORT
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .take()
+            },
+            move || app.shutdown().is_ok(),
+        )?;
+        self.active = false;
+        Ok(pending)
     }
 }
 
@@ -194,9 +258,12 @@ fn run_window_worker(
     let panicked = panic_pending.swap(false, Ordering::AcqRel);
     let window = window_pending.swap(false, Ordering::AcqRel);
     if requested || panicked {
-        succeeded &= crate::delivery::guarded_delivery("final urgent window flush", &mut flush_all).is_ok();
+        succeeded &=
+            crate::delivery::guarded_delivery("final urgent window flush", &mut flush_all).is_ok();
     } else if window {
-        succeeded &= crate::delivery::guarded_delivery("final metric window flush", &mut flush_metrics).is_ok();
+        succeeded &=
+            crate::delivery::guarded_delivery("final metric window flush", &mut flush_metrics)
+                .is_ok();
     }
     succeeded
 }
@@ -224,7 +291,12 @@ fn shutdown_providers(timeout: Duration) -> bool {
         return true;
     };
     drain_with_timeout_by(
-        || WINDOW_EXPORT.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).take(),
+        || {
+            WINDOW_EXPORT
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .take()
+        },
         timeout,
         move || app.shutdown().is_ok(),
     )
@@ -244,15 +316,25 @@ fn drain_with_timeout_by(
     timeout: Duration,
     shutdown: impl FnOnce() -> bool + Send + 'static,
 ) -> bool {
+    start_drain(take_worker, shutdown)
+        .ok()
+        .and_then(|pending| pending.wait(timeout))
+        .unwrap_or(false)
+}
+
+fn start_drain(
+    take_worker: impl FnOnce() -> Option<WindowExporter> + Send + 'static,
+    shutdown: impl FnOnce() -> bool + Send + 'static,
+) -> io::Result<ProcessShutdown> {
     let (sender_result, receiver) = mpsc::channel();
-    let shutdown = std::thread::Builder::new()
+    std::thread::Builder::new()
         .name("otel-shutdown".into())
         .spawn(move || {
             let worker_ok = drain_windows(take_worker());
             let providers_ok = shutdown();
             let _ = sender_result.send(worker_ok && providers_ok);
-        });
-    shutdown.is_ok() && matches!(receiver.recv_timeout(timeout), Ok(true))
+        })?;
+    Ok(ProcessShutdown { done: receiver })
 }
 
 #[cfg(test)]
@@ -262,15 +344,23 @@ mod tests {
         use std::sync::atomic::{AtomicBool, Ordering};
         static CHAINED: AtomicBool = AtomicBool::new(false);
         if std::env::var_os("TEST_PROCESS_PANIC_HOOK_CHILD").is_some() {
-            std::panic::set_hook(Box::new(|_| { CHAINED.store(true, Ordering::Release); }));
+            std::panic::set_hook(Box::new(|_| {
+                CHAINED.store(true, Ordering::Release);
+            }));
             let (sender, receiver) = mpsc::sync_channel(1);
             let urgent = Arc::new(AtomicBool::new(false));
             let worker = std::thread::spawn(|| true);
             *WINDOW_EXPORT.lock().unwrap() = Some(WindowExporter {
-                sender, worker, urgent: Arc::clone(&urgent),
+                sender,
+                worker,
+                urgent: Arc::clone(&urgent),
             });
             install_process_panic_hook();
-            assert!(std::thread::spawn(|| panic!("worker fixture")).join().is_err());
+            assert!(
+                std::thread::spawn(|| panic!("worker fixture"))
+                    .join()
+                    .is_err()
+            );
             assert!(CHAINED.load(Ordering::Acquire));
             assert!(PANIC_FLUSH_PENDING.swap(false, Ordering::AcqRel));
             assert!(urgent.load(Ordering::Acquire));
@@ -280,10 +370,16 @@ mod tests {
             return;
         }
         let output = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "process::tests::process_panic_hook_notifies_without_losing_previous_hook"])
+            .args([
+                "--exact",
+                "process::tests::process_panic_hook_notifies_without_losing_previous_hook",
+            ])
             .env("TEST_PROCESS_PANIC_HOOK_CHILD", "1")
-            .output().unwrap();
-        assert!(output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed")
+        );
     }
 
     #[test]
@@ -292,8 +388,17 @@ mod tests {
         drop(sender);
         let window = AtomicBool::new(true);
         let mut flushes = 0;
-        assert!(run_window_worker(receiver, &AtomicBool::new(false), &AtomicBool::new(false), &window,
-            || Ok(()), || { flushes += 1; Ok(()) }));
+        assert!(run_window_worker(
+            receiver,
+            &AtomicBool::new(false),
+            &AtomicBool::new(false),
+            &window,
+            || Ok(()),
+            || {
+                flushes += 1;
+                Ok(())
+            }
+        ));
         assert_eq!(flushes, 1);
         assert!(!window.load(Ordering::Acquire));
     }
@@ -306,10 +411,17 @@ mod tests {
         let urgent = AtomicBool::new(false);
         let panic_pending = AtomicBool::new(true);
         let mut flushes = 0;
-        assert!(run_window_worker(receiver, &urgent, &panic_pending, &AtomicBool::new(false), || {
-            flushes += 1;
-            Ok(())
-        }, || Ok(())));
+        assert!(run_window_worker(
+            receiver,
+            &urgent,
+            &panic_pending,
+            &AtomicBool::new(false),
+            || {
+                flushes += 1;
+                Ok(())
+            },
+            || Ok(())
+        ));
         assert_eq!(flushes, 1);
         assert!(!panic_pending.load(Ordering::Acquire));
     }
@@ -321,10 +433,17 @@ mod tests {
         let pending = Arc::new(AtomicBool::new(false));
         let worker_pending = Arc::clone(&pending);
         let worker = std::thread::spawn(move || {
-            run_window_worker(receiver, &AtomicBool::new(false), &worker_pending, &AtomicBool::new(false), || {
-                flushed.try_send(()).unwrap();
-                Ok(())
-            }, || Ok(()))
+            run_window_worker(
+                receiver,
+                &AtomicBool::new(false),
+                &worker_pending,
+                &AtomicBool::new(false),
+                || {
+                    flushed.try_send(()).unwrap();
+                    Ok(())
+                },
+                || Ok(()),
+            )
         });
         pending.store(true, Ordering::Release);
         assert!(done.recv_timeout(Duration::from_secs(1)).is_ok());
@@ -339,14 +458,21 @@ mod tests {
         let worker = std::thread::spawn(move || {
             let urgent = AtomicBool::new(false);
             let mut calls = 0;
-            run_window_worker(receive, &urgent, &AtomicBool::new(false), &AtomicBool::new(false), || Ok(()), || {
-                calls += 1;
-                if calls == 1 {
-                    panic!("metric exporter fixture");
-                }
-                completed.send(calls).unwrap();
-                Ok(())
-            })
+            run_window_worker(
+                receive,
+                &urgent,
+                &AtomicBool::new(false),
+                &AtomicBool::new(false),
+                || Ok(()),
+                || {
+                    calls += 1;
+                    if calls == 1 {
+                        panic!("metric exporter fixture");
+                    }
+                    completed.send(calls).unwrap();
+                    Ok(())
+                },
+            )
         });
         send.send(()).unwrap();
         send.send(()).unwrap();
@@ -363,12 +489,17 @@ mod tests {
         drop(send);
         let urgent = AtomicBool::new(true);
         let mut later_windows = 0;
-        let succeeded = run_window_worker(receive, &urgent, &AtomicBool::new(false), &AtomicBool::new(false), || {
-            panic!("urgent exporter fixture")
-        }, || {
-            later_windows += 1;
-            Ok(())
-        });
+        let succeeded = run_window_worker(
+            receive,
+            &urgent,
+            &AtomicBool::new(false),
+            &AtomicBool::new(false),
+            || panic!("urgent exporter fixture"),
+            || {
+                later_windows += 1;
+                Ok(())
+            },
+        );
         assert!(!succeeded);
         assert_eq!(later_windows, 1);
     }
@@ -433,13 +564,42 @@ mod tests {
     }
 
     #[test]
+    fn asynchronous_shutdown_can_be_polled_after_a_timeout() {
+        let (resume, blocked) = mpsc::channel();
+        let (started, ready) = mpsc::channel();
+        let pending = start_drain(
+            || None,
+            move || {
+                started.send(()).unwrap();
+                blocked.recv().unwrap();
+                true
+            },
+        )
+        .unwrap();
+        ready.recv_timeout(Duration::from_secs(1)).unwrap();
+        assert_eq!(pending.try_wait(), None);
+        assert_eq!(pending.wait(Duration::ZERO), None);
+        resume.send(()).unwrap();
+        assert_eq!(pending.wait(Duration::from_secs(1)), Some(true));
+    }
+
+    #[test]
+    fn asynchronous_shutdown_reports_coordinator_panic() {
+        let pending = start_drain(|| None, || panic!("shutdown fixture")).unwrap();
+        assert_eq!(pending.wait(Duration::from_secs(1)), Some(false));
+    }
+
+    #[test]
     fn timeout_includes_waiting_for_worker_registry() {
         let registry = Arc::new(Mutex::new(()));
         let guard = registry.lock().unwrap();
         let coordinator_registry = Arc::clone(&registry);
         let (done, completed) = mpsc::channel();
         assert!(!drain_with_timeout_by(
-            move || { drop(coordinator_registry.lock().unwrap()); None },
+            move || {
+                drop(coordinator_registry.lock().unwrap());
+                None
+            },
             Duration::ZERO,
             move || done.send(()).is_ok(),
         ));
