@@ -188,6 +188,9 @@ impl MetricQueue {
         let flush_after = thread::panicking();
         let Some(_permit) = self.tracker.try_acquire() else {
             self.dropped.fetch_add(1, Ordering::Relaxed);
+            if flush_after {
+                self.request_urgent_drain();
+            }
             return;
         };
         if !metric_labels_fit(&labels, self.limits) {
@@ -1039,7 +1042,7 @@ mod tests {
                 self.queue.submit(1.0, std::mem::take(&mut self.labels));
             }
         }
-        for oversized in [false, true] {
+        for mode in ["full", "oversized", "closed"] {
             let limits = OperationMetricBufferConfig {
                 queue_records: 1, batch_records: 1, max_attributes: 1,
                 max_attribute_bytes: 8, ..Default::default()
@@ -1050,15 +1053,18 @@ mod tests {
                 urgent: AtomicBool::new(false), worker: OnceLock::new(),
                 accepted: AtomicU64::new(0), dropped: AtomicU64::new(0), limits,
             });
-            if !oversized {
+            if mode == "full" {
                 queue.submit(1.0, Vec::new());
                 queue.notified.store(false, Ordering::Release);
+            }
+            if mode == "closed" {
+                queue.tracker.close();
             }
             let producer = Arc::clone(&queue);
             let _ = std::panic::catch_unwind(AssertUnwindSafe(move || {
                 let _during_unwind = DuringUnwind {
                     queue: producer,
-                    labels: if oversized { vec![KeyValue::new("oversized", "value")] } else { Vec::new() },
+                    labels: if mode == "oversized" { vec![KeyValue::new("oversized", "value")] } else { Vec::new() },
                 };
                 panic!("fixture");
             }));
