@@ -185,15 +185,16 @@ impl MetricQueue {
     }
 
     fn submit(&self, seconds: f64, labels: Vec<KeyValue>) {
+        let flush_after = thread::panicking();
         let Some(_permit) = self.tracker.try_acquire() else {
             self.dropped.fetch_add(1, Ordering::Relaxed);
             return;
         };
         if !metric_labels_fit(&labels, self.limits) {
             self.dropped.fetch_add(1, Ordering::Relaxed);
+            if flush_after { self.request_urgent_drain(); }
             return;
         }
-        let flush_after = thread::panicking();
         let observation = MetricObservation {
             seconds,
             labels: labels.into_boxed_slice(),
@@ -201,6 +202,7 @@ impl MetricQueue {
         };
         if self.records.push(observation).is_err() {
             self.dropped.fetch_add(1, Ordering::Relaxed);
+            if flush_after { self.request_urgent_drain(); }
             return;
         }
         self.accepted.fetch_add(1, Ordering::Relaxed);
@@ -210,6 +212,11 @@ impl MetricQueue {
         if flush_after || self.records.len() >= self.limits.batch_records {
             self.wake();
         }
+    }
+
+    fn request_urgent_drain(&self) {
+        self.urgent.store(true, Ordering::Release);
+        self.wake();
     }
 
     fn stop(&self) {
@@ -243,6 +250,17 @@ fn report_buffer_stats(
     let accepted_ok = accepted == 0 || emit(true, accepted);
     let dropped_ok = dropped == 0 || emit(false, dropped);
     accepted_ok && dropped_ok
+}
+
+// A panic flush must follow the queue drain, including when the panic's own
+// observation was dropped and therefore has no `flush_after` record.
+fn finish_urgent_drain(urgent: &mut bool, empty: bool) -> bool {
+    if *urgent && empty {
+        *urgent = false;
+        true
+    } else {
+        false
+    }
 }
 
 fn metric_labels_fit(labels: &[KeyValue], limits: OperationMetricBufferConfig) -> bool {
@@ -486,9 +504,13 @@ impl OperationMetrics {
                             failed |= !deliver(observation);
                         }
                         failed |= !report(background.stats());
+                        if background.urgent.swap(false, Ordering::AcqRel) || urgent_drain {
+                            let _ = std::panic::catch_unwind(crate::delivery::notify_after_unwind);
+                        }
                         break;
                     }
                     urgent_drain |= background.urgent.swap(false, Ordering::AcqRel);
+                    let mut flush_after_drain = false;
                     if urgent_drain
                         || background.records.len() >= background.limits.batch_records
                         || last_batch.elapsed() >= background.limits.interval
@@ -503,13 +525,14 @@ impl OperationMetrics {
                             failed |= !deliver(observation);
                         }
                         last_batch = Instant::now();
-                        if background.records.is_empty() {
-                            urgent_drain = false;
-                        }
+                        flush_after_drain = finish_urgent_drain(&mut urgent_drain, background.records.is_empty());
                     }
-                    if last_report.elapsed() >= background.limits.interval {
+                    if flush_after_drain || last_report.elapsed() >= background.limits.interval {
                         failed |= !report(background.stats());
                         last_report = Instant::now();
+                    }
+                    if flush_after_drain {
+                        let _ = std::panic::catch_unwind(crate::delivery::notify_after_unwind);
                     }
                     background.notified.store(false, Ordering::Release);
                     // Recheck after clearing the wake flag: a producer that
@@ -976,6 +999,56 @@ mod tests {
             panic!("fixture");
         }));
         assert!(queue.records.pop().unwrap().flush_after);
+    }
+
+    #[test]
+    fn dropped_unwind_observations_still_request_a_drain() {
+        struct DuringUnwind {
+            queue: Arc<MetricQueue>,
+            labels: Vec<KeyValue>,
+        }
+        impl Drop for DuringUnwind {
+            fn drop(&mut self) {
+                self.queue.submit(1.0, std::mem::take(&mut self.labels));
+            }
+        }
+        for oversized in [false, true] {
+            let limits = OperationMetricBufferConfig {
+                queue_records: 1, batch_records: 1, max_attributes: 1,
+                max_attribute_bytes: 8, ..Default::default()
+            };
+            let queue = Arc::new(MetricQueue {
+                records: ArrayQueue::new(1), tracker: OperationTracker::default(),
+                stopping: AtomicBool::new(false), notified: AtomicBool::new(false),
+                urgent: AtomicBool::new(false), worker: OnceLock::new(),
+                accepted: AtomicU64::new(0), dropped: AtomicU64::new(0), limits,
+            });
+            if !oversized {
+                queue.submit(1.0, Vec::new());
+                queue.notified.store(false, Ordering::Release);
+            }
+            let producer = Arc::clone(&queue);
+            let _ = std::panic::catch_unwind(AssertUnwindSafe(move || {
+                let _during_unwind = DuringUnwind {
+                    queue: producer,
+                    labels: if oversized { vec![KeyValue::new("oversized", "value")] } else { Vec::new() },
+                };
+                panic!("fixture");
+            }));
+            assert_eq!(queue.stats().dropped, 1);
+            assert!(queue.urgent.load(Ordering::Acquire));
+            assert!(queue.notified.load(Ordering::Acquire));
+        }
+    }
+
+    #[test]
+    fn urgent_notification_waits_until_buffer_is_empty() {
+        let mut urgent = true;
+        assert!(!finish_urgent_drain(&mut urgent, false));
+        assert!(urgent);
+        assert!(finish_urgent_drain(&mut urgent, true));
+        assert!(!urgent);
+        assert!(!finish_urgent_drain(&mut urgent, true));
     }
 
     #[test]
