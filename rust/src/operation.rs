@@ -316,13 +316,17 @@ impl OperationMetricWorker {
     /// Start the final drain without waiting on the calling thread.
     /// Wait for its result before flushing or stopping the meter provider.
     pub fn begin_finish(self) -> io::Result<OperationMetricDrain> {
+        self.try_begin_finish().map_err(|failure| failure.into_parts().0)
+    }
+
+    /// Close admission and start a drain, returning the worker if its
+    /// coordinator cannot start. Retry or finish it on a control thread.
+    pub fn try_begin_finish(self) -> Result<OperationMetricDrain, crate::DrainStartError<Self>> {
         self.queue.stop();
         let (sender, done) = mpsc::sync_channel(1);
-        thread::Builder::new()
-            .name("gotel-operation-metric-drain".into())
-            .spawn(move || {
-                let _ = sender.send(self.finish());
-            })?;
+        crate::delivery::start_owned(self, "gotel-operation-metric-drain", move |worker| {
+            let _ = sender.send(worker.finish());
+        })?;
         Ok(OperationMetricDrain { done })
     }
 }

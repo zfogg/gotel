@@ -115,6 +115,65 @@ impl std::error::Error for ShutdownStartError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> { Some(&self.error) }
 }
 
+/// A drain coordinator could not start; the caller still owns its worker.
+pub struct DrainStartError<T> {
+    error: std::io::Error,
+    worker: T,
+}
+
+impl<T> DrainStartError<T> {
+    /// Recover the spawn error and worker for retry or synchronous draining.
+    pub fn into_parts(self) -> (std::io::Error, T) { (self.error, self.worker) }
+}
+
+impl<T> std::fmt::Debug for DrainStartError<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DrainStartError").field("error", &self.error).finish_non_exhaustive()
+    }
+}
+
+impl<T> std::fmt::Display for DrainStartError<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "could not start telemetry drain: {}", self.error)
+    }
+}
+
+impl<T> std::error::Error for DrainStartError<T> {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> { Some(&self.error) }
+}
+
+pub(crate) fn start_owned<T: Send + 'static>(
+    worker: T,
+    name: &'static str,
+    drain: impl FnOnce(T) + Send + 'static,
+) -> Result<(), DrainStartError<T>> {
+    start_owned_with(worker, drain, |task| {
+        thread::Builder::new().name(name.into()).spawn(task).map(|_| ())
+    })
+}
+
+fn start_owned_with<T: Send + 'static>(
+    worker: T,
+    drain: impl FnOnce(T) + Send + 'static,
+    spawn: impl FnOnce(Box<dyn FnOnce() + Send>) -> std::io::Result<()>,
+) -> Result<(), DrainStartError<T>> {
+    let retained = Arc::new(Mutex::new(Some(worker)));
+    let worker_slot = Arc::clone(&retained);
+    let task = Box::new(move || {
+        let worker = worker_slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take().expect("drain worker has one owner");
+        drain(worker);
+    });
+    match spawn(task) {
+        Ok(()) => Ok(()),
+        Err(error) => {
+            let worker = retained.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+                .take().expect("failed drain spawn retains its worker");
+            Err(DrainStartError { error, worker })
+        }
+    }
+}
+
 /// A pending flush of an application's owned providers.
 ///
 /// Dropping the handle does not cancel the worker. Keep the process and the
@@ -231,12 +290,16 @@ impl FlushWorker {
     /// Stop producers before calling this method and wait for completion
     /// before shutting down the providers.
     pub fn begin_finish(self) -> std::io::Result<Flush> {
+        self.try_begin_finish().map_err(|failure| failure.into_parts().0)
+    }
+
+    /// Start a drain without waiting, returning the worker on spawn failure.
+    /// Stop producers first, and finish the drain before provider shutdown.
+    pub fn try_begin_finish(self) -> Result<Flush, DrainStartError<Self>> {
         let (report, done) = mpsc::sync_channel(1);
-        thread::Builder::new()
-            .name("gotel-failure-flush-drain".into())
-            .spawn(move || {
-                let _ = report.send(self.finish());
-            })?;
+        start_owned(self, "gotel-failure-flush-drain", move |worker| {
+            let _ = report.send(worker.finish());
+        })?;
         Ok(Flush { done })
     }
 }
@@ -520,6 +583,52 @@ mod tests {
         let (error, app) = failure.into_parts();
         assert_eq!(error.kind(), std::io::ErrorKind::Other);
         app.try_begin_shutdown().unwrap().wait(Duration::from_secs(1)).unwrap();
+    }
+
+    #[test]
+    fn failed_flush_drain_spawn_returns_worker_for_retry() {
+        let app = Application::with_providers(
+            "recoverable-flush", SdkTracerProvider::builder().build(),
+            SdkMeterProvider::default(), SdkLoggerProvider::default(),
+        ).unwrap();
+        let worker = FlushWorker::new(&app).unwrap();
+        worker.request();
+        let failure = match start_owned_with(worker, |worker| { let _ = worker.finish(); }, |task| {
+            drop(task);
+            Err(std::io::Error::other("thread creation fixture"))
+        }) {
+            Ok(()) => panic!("failed spawn unexpectedly started"),
+            Err(failure) => failure,
+        };
+        let (_, worker) = failure.into_parts();
+        worker.try_begin_finish().unwrap().wait(Duration::from_secs(1)).unwrap();
+        app.shutdown().unwrap();
+    }
+
+    #[test]
+    fn failed_metric_drain_spawn_returns_worker_with_accepted_data() {
+        use opentelemetry::{metrics::MeterProvider, trace::SpanKind};
+        let app = Application::with_providers(
+            "recoverable-metrics", SdkTracerProvider::builder().build(),
+            SdkMeterProvider::default(), SdkLoggerProvider::default(),
+        ).unwrap();
+        let (metrics, worker) = crate::OperationMetrics::buffered(
+            &app.meter_provider().meter("fixture"), "count", "duration", Default::default(),
+        ).unwrap();
+        app.operation(&opentelemetry::Context::new(), "work", SpanKind::Internal)
+            .unwrap().with_metrics(&metrics, Vec::new()).finish(crate::Outcome::Success, None);
+        let failure = match start_owned_with(worker, |worker| { let _ = worker.finish(); }, |task| {
+            drop(task);
+            Err(std::io::Error::other("thread creation fixture"))
+        }) {
+            Ok(()) => panic!("failed spawn unexpectedly started"),
+            Err(failure) => failure,
+        };
+        let (_, worker) = failure.into_parts();
+        let stats = worker.try_begin_finish().unwrap().wait(Duration::from_secs(1)).unwrap();
+        assert_eq!(stats.accepted, 1);
+        assert_eq!(stats.dropped, 0);
+        app.shutdown().unwrap();
     }
 
     #[test]

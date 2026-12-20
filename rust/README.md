@@ -162,7 +162,11 @@ without waiting; keep the process alive and explicitly finish for a confirmed
 drain. Span creation and ending remain governed by the configured SDK.
 `begin_finish()` closes admission immediately and starts the drain on a
 control thread. Its handle supports nonblocking polling and retryable timed
-waits; finish the drain before flushing the provider. An operation that unwinds
+waits; finish the drain before flushing the provider. Use `try_begin_finish()`
+to recover the worker through `DrainStartError::into_parts()` if the drain
+thread cannot start. Admission stays closed, so retry or call `finish()` on a
+control thread. The compatibility `begin_finish()` drops the worker on start
+failure and cannot confirm that its best-effort drain has finished. An operation that unwinds
 also requests a coalesced failure flush after its queued metric is recorded,
 because the panic hook's earlier flush can run before the metric reaches the
 SDK. A full or closed queue can still drop that metric.
@@ -209,7 +213,8 @@ returns any flush error. Neither a panic hook nor a background flush can
 guarantee delivery after abrupt process termination.
 Alternatively, `begin_finish()` starts the drain on a coordinator thread and
 returns a handle that can be polled or waited on; finish that drain before
-shutting down the providers.
+shutting down the providers. `try_begin_finish()` returns the flush worker on
+coordinator spawn failure so it can be retried or finished on a control thread.
 If an exporter unwinds during a flush, the worker records an error and stays
 available for later requests. Its own panic does not enqueue another flush;
 the previous panic hook still runs.
