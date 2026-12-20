@@ -23,11 +23,10 @@ impl WindowGauge {
             .f64_observable_gauge(name)
             .with_unit(unit)
             .with_callback(move |gauge| {
-                if let Some(point) = observation
-                    .lock()
-                    .ok()
-                    .and_then(|mut pending| pending.take())
-                {
+                let point = observation.lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .take();
+                if let Some(point) = point {
                     gauge.observe(point.value, &point.labels);
                 }
             })
@@ -37,12 +36,11 @@ impl WindowGauge {
 
     /// Replace the pending observation with the latest value.
     pub fn record(&self, value: f64, labels: &[KeyValue]) {
-        if let Ok(mut pending) = self.pending.lock() {
-            *pending = Some(WindowPoint {
-                value,
-                labels: labels.to_vec(),
-            });
-        }
+        let mut pending = self.pending.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        *pending = Some(WindowPoint {
+            value,
+            labels: labels.to_vec(),
+        });
     }
 
     /// Attempt to replace the pending point without waiting for a collector
@@ -72,9 +70,7 @@ impl WindowGauge {
 
     /// Discard pending values or buffered samples.
     pub fn clear(&self) {
-        if let Ok(mut pending) = self.pending.lock() {
-            *pending = None;
-        }
+        *self.pending.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
     }
 }
 
@@ -186,6 +182,21 @@ mod tests {
         gauge.clear();
         provider.force_flush().unwrap();
         assert_eq!(snapshots(), 1);
+
+        // A producer panic must not make subsequent successful submissions
+        // invisible to the collector forever.
+        let pending = gauge.pending.clone();
+        let _ = std::thread::spawn(move || {
+            let _held = pending.lock().unwrap();
+            panic!("poison gauge slot");
+        }).join();
+        assert!(gauge.try_record(3.0, &[]));
+        provider.force_flush().unwrap();
+        assert_eq!(snapshots(), 2);
+        gauge.record(4.0, &[]);
+        gauge.clear();
+        provider.force_flush().unwrap();
+        assert_eq!(snapshots(), 2);
     }
 
     #[test]
