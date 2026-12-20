@@ -200,6 +200,17 @@ pub struct FlushWorker {
 
 type WakeSlot = Arc<RwLock<Option<(Arc<()>, mpsc::SyncSender<FlushMessage>)>>>;
 
+// The permit moves into the worker before it starts. It is also dropped when
+// thread creation fails or setup unwinds, so a failed start cannot strand the
+// reusable signal in its attached state.
+struct FlushAttachment(Arc<AtomicBool>);
+
+impl Drop for FlushAttachment {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
 /// Cloneable, nonblocking flush notification for producer and panic paths.
 /// Stop producers before finishing the worker. This handle does not keep the
 /// worker alive; a request while no worker is attached remains pending until a
@@ -256,27 +267,16 @@ impl FlushWorker {
         if signal.attached.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).is_err() {
             return Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, "flush signal already has a worker"));
         }
+        let attachment = FlushAttachment(Arc::clone(&signal.attached));
         let app = app.background_copy();
         let (sender, receiver) = mpsc::sync_channel(1);
         let urgent = Arc::clone(&signal.urgent);
-        let attached = Arc::clone(&signal.attached);
         let worker = thread::Builder::new()
             .name("gotel-failure-flush".into())
             .spawn(move || {
-                struct Attachment(Arc<AtomicBool>);
-                impl Drop for Attachment {
-                    fn drop(&mut self) { self.0.store(false, Ordering::Release); }
-                }
-                let _attachment = Attachment(attached);
+                let _attachment = attachment;
                 run_flush_worker(receiver, &urgent, || app.force_flush())
-            });
-        let worker = match worker {
-            Ok(worker) => worker,
-            Err(error) => {
-                signal.attached.store(false, Ordering::Release);
-                return Err(error);
-            }
-        };
+            })?;
         let token = Arc::new(());
         {
             let mut slot = signal.wake.write().unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -1077,6 +1077,21 @@ mod tests {
         assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists);
         worker.finish().unwrap();
         FlushWorker::with_signal(&app, &signal).unwrap().finish().unwrap();
+    }
+
+    #[test]
+    fn flush_attachment_releases_on_setup_unwind() {
+        let signal = FlushSignal::default();
+        assert!(!signal.attached.swap(true, Ordering::AcqRel));
+        let result = std::panic::catch_unwind({
+            let attached = Arc::clone(&signal.attached);
+            move || {
+                let _attachment = FlushAttachment(attached);
+                panic!("setup fixture");
+            }
+        });
+        assert!(result.is_err());
+        assert!(!signal.attached.load(Ordering::Acquire));
     }
 
     #[test]
