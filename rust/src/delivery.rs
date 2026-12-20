@@ -36,6 +36,24 @@ pub(crate) fn guarded_delivery(
     result
 }
 
+/// If the OS cannot start a signal worker, run that signal on the control
+/// thread after all other worker starts have been attempted. This function is
+/// used only by synchronous flush/shutdown operations, never by producers.
+pub(crate) fn join_or_deliver<'scope>(
+    worker: std::io::Result<thread::ScopedJoinHandle<'scope, OTelSdkResult>>,
+    operation: &str,
+    fallback: impl FnOnce() -> OTelSdkResult,
+) -> OTelSdkResult {
+    match worker {
+        Ok(worker) => worker.join().unwrap_or_else(|_| {
+            Err(OTelSdkError::InternalFailure(
+                format!("telemetry worker panicked during {operation}"),
+            ))
+        }),
+        Err(_) => guarded_delivery(operation, fallback),
+    }
+}
+
 fn run_flush_worker(
     receiver: Receiver<()>,
     urgent: &AtomicBool,
@@ -377,6 +395,36 @@ impl DeliveryConfig {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn failed_signal_worker_spawn_runs_fallback_on_control_thread() {
+        use super::*;
+        let control = thread::current().id();
+        let result = join_or_deliver(
+            Err(std::io::Error::other("thread creation fixture")),
+            "fixture flush",
+            || {
+                assert_eq!(thread::current().id(), control);
+                Ok(())
+            },
+        );
+        assert!(result.is_ok());
+        let error = join_or_deliver(
+            Err(std::io::Error::other("thread creation fixture")),
+            "fixture flush",
+            || panic!("fixture exporter"),
+        );
+        assert!(matches!(error, Err(OTelSdkError::InternalFailure(_))));
+    }
+
+    #[test]
+    fn started_signal_worker_does_not_run_fallback() {
+        use super::*;
+        thread::scope(|scope| {
+            let worker = thread::Builder::new().spawn_scoped(scope, || Ok(()));
+            assert!(join_or_deliver(worker, "fixture", || panic!("unexpected fallback")).is_ok());
+        });
+    }
+
     #[cfg(feature = "otlp-core")]
     #[test]
     fn default_request_timeout_is_resolved_per_signal() {

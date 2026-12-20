@@ -179,6 +179,11 @@ For a non-final drain, `Application::begin_flush` starts a coordinator without
 stopping the providers. A timed-out wait may be retried on the same handle.
 Only records submitted before the flush starts are candidates for that flush;
 stop producers before the final shutdown to drain accepted work.
+Flush and shutdown attempt separate workers for traces, metrics, and logs. If
+the OS cannot start a signal worker, that signal runs on the coordinator after
+the other starts are attempted. Multiple failed spawns fall back serially, so a
+stalled exporter can delay another fallback; none of this runs on a producer
+when using the asynchronous APIs.
 
 For rare failure paths, `FlushWorker::new(&app)` starts a dedicated worker with
 a one-request queue. `request()` never waits for an exporter; `try_request()`

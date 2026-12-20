@@ -258,30 +258,28 @@ impl Application {
             namespace.into(),
         ))
     }
-    /// Flush all owned signals concurrently, even if one signal fails or stalls.
+    /// Flush owned signals concurrently when workers can be started. A failed
+    /// spawn runs on this control thread; multiple fallback drains are serial.
     /// This method waits for all flushes. No global state is changed.
     pub fn force_flush(&self) -> opentelemetry_sdk::error::OTelSdkResult {
         std::thread::scope(|scope| {
-            let traces = scope.spawn(|| {
+            let traces = std::thread::Builder::new().name("gotel-traces-flush".into()).spawn_scoped(scope, || {
                 crate::delivery::guarded_delivery("traces flush", || self.tracer.force_flush())
             });
-            let metrics = scope.spawn(|| {
+            let metrics = std::thread::Builder::new().name("gotel-metrics-flush".into()).spawn_scoped(scope, || {
                 crate::delivery::guarded_delivery("metrics flush", || self.meter.force_flush())
             });
-            let logs = scope.spawn(|| {
+            let logs = std::thread::Builder::new().name("gotel-logs-flush".into()).spawn_scoped(scope, || {
                 crate::delivery::guarded_delivery("logs flush", || self.logger.force_flush())
             });
-            let join = |result: std::thread::Result<opentelemetry_sdk::error::OTelSdkResult>,
-                        signal: &str| {
-                result.unwrap_or_else(|_| {
-                    Err(opentelemetry_sdk::error::OTelSdkError::InternalFailure(
-                        format!("{signal} flush panicked"),
-                    ))
-                })
-            };
-            let traces = join(traces.join(), "traces");
-            let metrics = join(metrics.join(), "metrics");
-            let logs = join(logs.join(), "logs");
+            // Execute failed spawns before joining any worker: a stalled
+            // exporter must not prevent another signal's fallback starting.
+            let trace_fallback = traces.is_err().then(|| crate::delivery::guarded_delivery("traces flush", || self.tracer.force_flush()));
+            let metric_fallback = metrics.is_err().then(|| crate::delivery::guarded_delivery("metrics flush", || self.meter.force_flush()));
+            let log_fallback = logs.is_err().then(|| crate::delivery::guarded_delivery("logs flush", || self.logger.force_flush()));
+            let traces = crate::delivery::join_or_deliver(traces, "traces flush", || trace_fallback.expect("failed spawn has a fallback"));
+            let metrics = crate::delivery::join_or_deliver(metrics, "metrics flush", || metric_fallback.expect("failed spawn has a fallback"));
+            let logs = crate::delivery::join_or_deliver(logs, "logs flush", || log_fallback.expect("failed spawn has a fallback"));
             traces.and(metrics).and(logs)
         })
     }
@@ -304,34 +302,26 @@ impl Application {
             payload: self.payload.clone(),
         }
     }
-    /// Shut down all owned signals concurrently so a slow exporter cannot delay
-    /// the other signals' final export. Stop application work before calling.
+    /// Shut down owned signals concurrently when workers can be started. A
+    /// failed spawn runs on this control thread; multiple fallbacks are serial.
+    /// Stop application work before calling.
     pub fn shutdown(&self) -> opentelemetry_sdk::error::OTelSdkResult {
         std::thread::scope(|scope| {
-            let traces = scope.spawn(|| {
+            let traces = std::thread::Builder::new().name("gotel-traces-shutdown".into()).spawn_scoped(scope, || {
                 crate::delivery::guarded_delivery("traces shutdown", || self.tracer.shutdown())
             });
-            let metrics = scope.spawn(|| {
+            let metrics = std::thread::Builder::new().name("gotel-metrics-shutdown".into()).spawn_scoped(scope, || {
                 crate::delivery::guarded_delivery("metrics shutdown", || self.meter.shutdown())
             });
-            let logs = scope.spawn(|| {
+            let logs = std::thread::Builder::new().name("gotel-logs-shutdown".into()).spawn_scoped(scope, || {
                 crate::delivery::guarded_delivery("logs shutdown", || self.logger.shutdown())
             });
-            let traces = traces.join().unwrap_or_else(|_| {
-                Err(opentelemetry_sdk::error::OTelSdkError::InternalFailure(
-                    "traces shutdown panicked".into(),
-                ))
-            });
-            let metrics = metrics.join().unwrap_or_else(|_| {
-                Err(opentelemetry_sdk::error::OTelSdkError::InternalFailure(
-                    "metrics shutdown panicked".into(),
-                ))
-            });
-            let logs = logs.join().unwrap_or_else(|_| {
-                Err(opentelemetry_sdk::error::OTelSdkError::InternalFailure(
-                    "logs shutdown panicked".into(),
-                ))
-            });
+            let trace_fallback = traces.is_err().then(|| crate::delivery::guarded_delivery("traces shutdown", || self.tracer.shutdown()));
+            let metric_fallback = metrics.is_err().then(|| crate::delivery::guarded_delivery("metrics shutdown", || self.meter.shutdown()));
+            let log_fallback = logs.is_err().then(|| crate::delivery::guarded_delivery("logs shutdown", || self.logger.shutdown()));
+            let traces = crate::delivery::join_or_deliver(traces, "traces shutdown", || trace_fallback.expect("failed spawn has a fallback"));
+            let metrics = crate::delivery::join_or_deliver(metrics, "metrics shutdown", || metric_fallback.expect("failed spawn has a fallback"));
+            let logs = crate::delivery::join_or_deliver(logs, "logs shutdown", || log_fallback.expect("failed spawn has a fallback"));
             traces.and(metrics).and(logs)
         })
     }
