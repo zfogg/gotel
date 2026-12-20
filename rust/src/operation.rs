@@ -252,14 +252,29 @@ fn report_buffer_stats(
     accepted_ok && dropped_ok
 }
 
-// A panic flush must follow the queue drain, including when the panic's own
-// observation was dropped and therefore has no `flush_after` record.
-fn finish_urgent_drain(urgent: &mut bool, empty: bool) -> bool {
-    if *urgent && empty {
-        *urgent = false;
-        true
-    } else {
-        false
+// Notify after a bounded batch even under continuous load, and again once the
+// urgent backlog is empty. Each new panic request starts a fresh notification.
+#[derive(Default)]
+struct UrgentDrain {
+    active: bool,
+    notified: bool,
+}
+
+impl UrgentDrain {
+    fn request(&mut self) {
+        self.active = true;
+        self.notified = false;
+    }
+
+    fn after_batch(&mut self, empty: bool) -> bool {
+        if !self.active { return false; }
+        let notify = !self.notified || empty;
+        self.notified = true;
+        if empty {
+            self.active = false;
+            self.notified = false;
+        }
+        notify
     }
 }
 
@@ -496,7 +511,7 @@ impl OperationMetrics {
                     })
                 };
                 let mut last_batch = Instant::now();
-                let mut urgent_drain = false;
+                let mut urgent_drain = UrgentDrain::default();
                 loop {
                     if background.stopping.load(Ordering::Acquire) {
                         background.tracker.close_and_wait();
@@ -504,14 +519,16 @@ impl OperationMetrics {
                             failed |= !deliver(observation);
                         }
                         failed |= !report(background.stats());
-                        if background.urgent.swap(false, Ordering::AcqRel) || urgent_drain {
+                        if background.urgent.swap(false, Ordering::AcqRel) || urgent_drain.active {
                             let _ = std::panic::catch_unwind(crate::delivery::notify_after_unwind);
                         }
                         break;
                     }
-                    urgent_drain |= background.urgent.swap(false, Ordering::AcqRel);
+                    if background.urgent.swap(false, Ordering::AcqRel) {
+                        urgent_drain.request();
+                    }
                     let mut flush_after_drain = false;
-                    if urgent_drain
+                    if urgent_drain.active
                         || background.records.len() >= background.limits.batch_records
                         || last_batch.elapsed() >= background.limits.interval
                     {
@@ -525,7 +542,7 @@ impl OperationMetrics {
                             failed |= !deliver(observation);
                         }
                         last_batch = Instant::now();
-                        flush_after_drain = finish_urgent_drain(&mut urgent_drain, background.records.is_empty());
+                        flush_after_drain = urgent_drain.after_batch(background.records.is_empty());
                     }
                     if flush_after_drain || last_report.elapsed() >= background.limits.interval {
                         failed |= !report(background.stats());
@@ -537,7 +554,7 @@ impl OperationMetrics {
                     background.notified.store(false, Ordering::Release);
                     // Recheck after clearing the wake flag: a producer that
                     // raced with the clear either observes it or is seen here.
-                    if urgent_drain
+                    if urgent_drain.active
                         || background.stopping.load(Ordering::Acquire)
                         || background.urgent.load(Ordering::Acquire)
                         || background.records.len() >= background.limits.batch_records
@@ -1042,13 +1059,24 @@ mod tests {
     }
 
     #[test]
-    fn urgent_notification_waits_until_buffer_is_empty() {
-        let mut urgent = true;
-        assert!(!finish_urgent_drain(&mut urgent, false));
-        assert!(urgent);
-        assert!(finish_urgent_drain(&mut urgent, true));
-        assert!(!urgent);
-        assert!(!finish_urgent_drain(&mut urgent, true));
+    fn urgent_notification_progresses_under_load_and_after_drain() {
+        let mut urgent = UrgentDrain::default();
+        assert!(!urgent.after_batch(true));
+        urgent.request();
+        assert!(urgent.after_batch(false));
+        assert!(urgent.active);
+        assert!(!urgent.after_batch(false));
+        // A second panic while the queue remains busy starts a new request.
+        urgent.request();
+        assert!(urgent.after_batch(false));
+        assert!(!urgent.after_batch(false));
+        assert!(urgent.after_batch(true));
+        assert!(!urgent.active);
+        assert!(!urgent.after_batch(true));
+        // An empty first drain needs only one notification.
+        urgent.request();
+        assert!(urgent.after_batch(true));
+        assert!(!urgent.active);
     }
 
     #[test]
