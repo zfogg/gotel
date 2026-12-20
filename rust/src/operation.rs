@@ -433,6 +433,16 @@ impl OperationMetrics {
         duration: &'static str,
         limits: OperationMetricBufferConfig,
     ) -> io::Result<(Self, OperationMetricWorker)> {
+        Self::buffered_with_notifier(meter, count, duration, limits, crate::delivery::notify_after_unwind)
+    }
+
+    fn buffered_with_notifier(
+        meter: &Meter,
+        count: &'static str,
+        duration: &'static str,
+        limits: OperationMetricBufferConfig,
+        notify: impl Fn() + Send + 'static,
+    ) -> io::Result<(Self, OperationMetricWorker)> {
         if limits.queue_records == 0
             || limits.batch_records == 0
             || limits.batch_records > limits.queue_records
@@ -492,7 +502,7 @@ impl OperationMetrics {
                     // a flush before this observation reached the SDK. A
                     // second coalesced request closes that ordering gap.
                     if observation.flush_after {
-                        let _ = std::panic::catch_unwind(crate::delivery::notify_after_unwind);
+                        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(&notify));
                     }
                     duration_ok && count_ok
                 };
@@ -520,7 +530,7 @@ impl OperationMetrics {
                         }
                         failed |= !report(background.stats());
                         if background.urgent.swap(false, Ordering::AcqRel) || urgent_drain.active {
-                            let _ = std::panic::catch_unwind(crate::delivery::notify_after_unwind);
+                            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(&notify));
                         }
                         break;
                     }
@@ -549,7 +559,7 @@ impl OperationMetrics {
                         last_report = Instant::now();
                     }
                     if flush_after_drain {
-                        let _ = std::panic::catch_unwind(crate::delivery::notify_after_unwind);
+                        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(&notify));
                     }
                     background.notified.store(false, Ordering::Release);
                     // Recheck after clearing the wake flag: a producer that
@@ -1182,6 +1192,53 @@ mod tests {
         }));
         wait_for_metric_queue(&queue);
         assert_eq!(worker.finish().unwrap().accepted, 3);
+    }
+
+    #[test]
+    fn urgent_notification_follows_delivery_and_drop_statistics() {
+        use opentelemetry_sdk::metrics::{
+            InMemoryMetricExporter, PeriodicReader,
+            data::{AggregatedMetrics, MetricData},
+        };
+        let exporter = InMemoryMetricExporter::default();
+        let provider = SdkMeterProvider::builder()
+            .with_reader(PeriodicReader::builder(exporter.clone()).build()).build();
+        let meter = provider.meter("fixture");
+        let (notified, notifications) = mpsc::channel();
+        let limits = OperationMetricBufferConfig {
+            queue_records: 8, batch_records: 4, max_attributes: 1,
+            interval: Duration::from_secs(5), ..Default::default()
+        };
+        let (metrics, worker) = OperationMetrics::buffered_with_notifier(
+            &meter, "fixture.urgent.count", "fixture.urgent.duration", limits,
+            move || { let _ = notified.send(()); },
+        ).unwrap();
+        let queue = Arc::clone(metrics.buffered.as_ref().unwrap());
+        queue.submit(1.0, Vec::new());
+        queue.submit(1.0, Vec::new());
+        queue.submit(1.0, vec![KeyValue::new("one", 1), KeyValue::new("two", 2)]);
+        // The previous unit test establishes that rejected unwind submissions
+        // set this same flag. Keep this ordering test independent of the
+        // process-global panic hook and test runner's parallelism.
+        queue.request_urgent_drain();
+        notifications.recv_timeout(Duration::from_secs(1)).unwrap();
+        provider.force_flush().unwrap();
+        let batches = exporter.get_finished_metrics().unwrap();
+        let total = |name: &str| -> u64 {
+            batches.iter().flat_map(|batch| batch.scope_metrics())
+                .flat_map(|scope| scope.metrics()).filter(|metric| metric.name() == name)
+                .filter_map(|metric| match metric.data() {
+                    AggregatedMetrics::U64(MetricData::Sum(sum)) =>
+                        Some(sum.data_points().map(|point| point.value()).sum::<u64>()),
+                    _ => None,
+                }).sum()
+        };
+        assert_eq!(total("fixture.urgent.count"), 2);
+        assert_eq!(total("gotel.operation.buffer.accepted"), 2);
+        assert_eq!(total("gotel.operation.buffer.dropped"), 1);
+        let stats = worker.finish().unwrap();
+        assert_eq!(stats.accepted, 2);
+        assert_eq!(stats.dropped, 1);
     }
 
     #[test]
