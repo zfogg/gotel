@@ -205,6 +205,11 @@ pub struct FlushSignal {
 }
 
 impl FlushSignal {
+    /// Reuse an existing panic flag while retaining a replaceable worker wake.
+    pub fn with_request_flag(urgent: Arc<AtomicBool>) -> Self {
+        Self { urgent, ..Self::default() }
+    }
+
     /// Request a flush without waiting. Returns true when this request sets a
     /// previously clear flag; false means another request is already pending.
     pub fn request(&self) -> bool {
@@ -260,7 +265,7 @@ impl FlushWorker {
     /// channel; an idle worker checks it within 50 ms. Stop producers before
     /// finishing the worker so no request arrives after its final drain.
     pub fn with_request_flag(app: &Application, urgent: Arc<AtomicBool>) -> std::io::Result<Self> {
-        Self::with_signal(app, &FlushSignal { urgent, ..FlushSignal::default() })
+        Self::with_signal(app, &FlushSignal::with_request_flag(urgent))
     }
 
     /// Obtain a cloneable, nonblocking signal for coalesced flush requests.
