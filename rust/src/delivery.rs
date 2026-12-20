@@ -962,6 +962,16 @@ mod tests {
     }
 
     #[test]
+    fn flush_signal_preserves_an_external_pending_flag() {
+        let pending = Arc::new(AtomicBool::new(true));
+        let signal = FlushSignal::with_request_flag(Arc::clone(&pending));
+        assert!(!signal.request());
+        assert!(pending.swap(false, Ordering::AcqRel));
+        assert!(signal.request());
+        assert!(pending.load(Ordering::Acquire));
+    }
+
+    #[test]
     fn flush_signal_wakes_attached_worker_without_waiting_for_poll() {
         let signal = FlushSignal::default();
         let (sender, receiver) = mpsc::sync_channel(1);
