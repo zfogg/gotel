@@ -151,8 +151,12 @@ For high-volume operation counters and duration histograms,
 dedicated aggregation worker. Attach the returned metrics with
 `Operation::with_metrics`. `OperationMetricBufferConfig` limits the number of
 queued observations, attributes per observation and logical attribute bytes;
-full, closed or oversized observations are dropped and counted. These limits do
-not bound allocator overhead or memory already owned by caller-provided values.
+full, closed or oversized observations are dropped and counted. The worker
+periodically records `gotel.operation.buffer.accepted` and
+`gotel.operation.buffer.dropped`, tagged with `gotel.operation.metric`, so
+buffer pressure is visible before shutdown. It also records final deltas after
+producers drain. These limits do not bound allocator overhead or memory already
+owned by caller-provided values.
 The worker records the observations into the SDK; normal SDK batching still
 controls network export. Stop producers and wait for their `OperationTracker`,
 then call `OperationMetricWorker::finish` on a control thread before flushing

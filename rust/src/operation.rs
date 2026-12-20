@@ -214,6 +214,23 @@ impl MetricQueue {
     }
 }
 
+// Called only by the aggregation worker. Keep deltas separate from the
+// producer atomics so a periodic collection does not reset concurrent counts.
+fn report_buffer_stats(
+    current: OperationMetricBufferStats,
+    reported: &mut OperationMetricBufferStats,
+    mut emit: impl FnMut(bool, u64) -> bool,
+) -> bool {
+    let accepted = current.accepted.wrapping_sub(reported.accepted);
+    let dropped = current.dropped.wrapping_sub(reported.dropped);
+    // Advance before invoking an instrument: if it panics after recording we
+    // cannot know whether retrying would double count.
+    *reported = current;
+    let accepted_ok = accepted == 0 || emit(true, accepted);
+    let dropped_ok = dropped == 0 || emit(false, dropped);
+    accepted_ok && dropped_ok
+}
+
 fn metric_labels_fit(labels: &[KeyValue], limits: OperationMetricBufferConfig) -> bool {
     if labels.len() > limits.max_attributes {
         return false;
@@ -394,44 +411,56 @@ impl OperationMetrics {
         let background = Arc::clone(&queue);
         let counter = metrics.count.clone();
         let histogram = metrics.duration.clone();
+        let accepted = meter.u64_counter("gotel.operation.buffer.accepted").build();
+        let dropped = meter.u64_counter("gotel.operation.buffer.dropped").build();
+        let metric_label = [KeyValue::new("gotel.operation.metric", count)];
         let worker = thread::Builder::new()
             .name("gotel-operation-metrics".into())
             .spawn(move || {
                 let _ = background.worker.set(thread::current());
                 let mut failed = false;
-                let mut deliver = |observation: MetricObservation| {
+                let deliver = |observation: MetricObservation| {
                     // An instrument panic must not strand other accepted records
                     // or replace an application panic on a producer thread.
-                    if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let duration_ok = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                         histogram.record(observation.seconds, &observation.labels)
-                    }))
-                    .is_err()
-                    {
-                        failed = true;
-                    }
-                    if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    })).is_ok();
+                    let count_ok = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                         counter.add(1, &observation.labels)
-                    }))
-                    .is_err()
-                    {
-                        failed = true;
-                    }
+                    })).is_ok();
                     // The panic hook and Operation::drop may have requested
                     // a flush before this observation reached the SDK. A
                     // second coalesced request closes that ordering gap.
                     if observation.flush_after {
                         let _ = std::panic::catch_unwind(crate::delivery::notify_after_unwind);
                     }
+                    duration_ok && count_ok
                 };
+                let mut reported = OperationMetricBufferStats::default();
+                let mut last_report = Instant::now();
+                let mut report = |current| report_buffer_stats(current, &mut reported, |was_accepted, amount| {
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        if was_accepted { accepted.add(amount, &metric_label); }
+                        else { dropped.add(amount, &metric_label); }
+                    })).is_ok()
+                });
                 loop {
-                    while let Some(observation) = background.records.pop() {
-                        deliver(observation);
+                    // Bound each drain pass so a permanently busy producer
+                    // queue cannot starve statistics or shutdown checks.
+                    for _ in 0..256 {
+                        let Some(observation) = background.records.pop() else { break; };
+                        failed |= !deliver(observation);
+                    }
+                    if last_report.elapsed() >= background.limits.interval {
+                        failed |= !report(background.stats());
+                        last_report = Instant::now();
                     }
                     if background.stopping.load(Ordering::Acquire) {
                         background.tracker.close_and_wait();
                         while let Some(observation) = background.records.pop() {
-                            deliver(observation);
+                            failed |= !deliver(observation);
                         }
+                        failed |= !report(background.stats());
                         break;
                     }
                     background.notified.store(false, Ordering::Release);
@@ -579,6 +608,22 @@ impl Drop for Operation {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn buffer_stats_report_deltas_without_duplicate_counts() {
+        use super::{OperationMetricBufferStats, report_buffer_stats};
+        let mut reported = OperationMetricBufferStats::default();
+        let mut sent = Vec::new();
+        assert!(report_buffer_stats(OperationMetricBufferStats { accepted: 4, dropped: 1 }, &mut reported,
+            |accepted, count| { sent.push((accepted, count)); true }));
+        assert!(report_buffer_stats(OperationMetricBufferStats { accepted: 4, dropped: 1 }, &mut reported,
+            |accepted, count| { sent.push((accepted, count)); true }));
+        assert!(!report_buffer_stats(OperationMetricBufferStats { accepted: 7, dropped: 3 }, &mut reported,
+            |accepted, count| { sent.push((accepted, count)); !accepted }));
+        assert!(report_buffer_stats(OperationMetricBufferStats { accepted: 8, dropped: 3 }, &mut reported,
+            |accepted, count| { sent.push((accepted, count)); true }));
+        assert_eq!(sent, [(true, 4), (false, 1), (true, 3), (false, 2), (true, 1)]);
+    }
+
     use super::*;
     use crate::Application;
     use opentelemetry::{metrics::MeterProvider, trace::SpanKind};
