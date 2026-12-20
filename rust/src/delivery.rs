@@ -248,8 +248,10 @@ impl FlushWorker {
         Self::with_request_flag(app, Arc::new(AtomicBool::new(false)))
     }
 
-    /// Attach a reusable signal to this worker. The same signal may be used
-    /// for a replacement worker after the previous worker has finished.
+    /// Attach a reusable signal to this worker. Only one worker may use a
+    /// signal at a time; an overlapping attachment returns `AlreadyExists`.
+    /// A replacement can attach after the previous worker has exited, including
+    /// after an unfinished handle is dropped and its worker drains in the background.
     pub fn with_signal(app: &Application, signal: &FlushSignal) -> std::io::Result<Self> {
         if signal.attached.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).is_err() {
             return Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, "flush signal already has a worker"));
@@ -1074,6 +1076,31 @@ mod tests {
         };
         assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists);
         worker.finish().unwrap();
+        FlushWorker::with_signal(&app, &signal).unwrap().finish().unwrap();
+    }
+
+    #[test]
+    fn flush_signal_stays_attached_until_drain_finishes() {
+        let (started, started_rx) = mpsc::channel();
+        let (resume, resume_rx) = mpsc::channel();
+        let app = Application::with_providers(
+            "signal-drain", SdkTracerProvider::builder()
+                .with_span_processor(PausedFlush { started, resume: Mutex::new(resume_rx) }).build(),
+            SdkMeterProvider::default(), SdkLoggerProvider::builder().build(),
+        ).unwrap();
+        let signal = FlushSignal::default();
+        let worker = FlushWorker::with_signal(&app, &signal).unwrap();
+        worker.request();
+        started_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+        let drain = worker.begin_finish().unwrap();
+        let error = match FlushWorker::with_signal(&app, &signal) {
+            Ok(_) => panic!("replacement accepted during drain"),
+            Err(error) => error,
+        };
+        assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists);
+        resume.send(()).unwrap();
+        drain.wait(Duration::from_secs(1)).unwrap();
+        // The replacement need not flush to prove the attachment was released.
         FlushWorker::with_signal(&app, &signal).unwrap().finish().unwrap();
     }
 
