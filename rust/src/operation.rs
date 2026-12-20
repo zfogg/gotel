@@ -128,7 +128,9 @@ pub struct OperationMetricBufferConfig {
     pub batch_records: usize,
     /// Maximum attributes per observation, including the outcome attribute.
     pub max_attributes: usize,
-    /// Maximum total logical attribute bytes per observation.
+    /// Maximum attribute bytes per observation, including retained array
+    /// capacity and UTF-8 contents. The attribute count separately bounds
+    /// fixed per-attribute overhead.
     pub max_attribute_bytes: usize,
     /// Longest idle time before the worker checks for pending observations.
     pub interval: Duration,
@@ -252,12 +254,18 @@ fn metric_labels_fit(labels: &[KeyValue], limits: OperationMetricBufferConfig) -
         let value_bytes = match &label.value {
             Value::Bool(_) | Value::I64(_) | Value::F64(_) => 8,
             Value::String(value) => value.as_str().len(),
-            Value::Array(Array::Bool(values)) => values.len(),
-            Value::Array(Array::I64(values)) => values.len().saturating_mul(8),
-            Value::Array(Array::F64(values)) => values.len().saturating_mul(8),
+            Value::Array(Array::Bool(values)) => values
+                .capacity()
+                .saturating_mul(std::mem::size_of::<bool>()),
+            Value::Array(Array::I64(values)) => {
+                values.capacity().saturating_mul(std::mem::size_of::<i64>())
+            }
+            Value::Array(Array::F64(values)) => {
+                values.capacity().saturating_mul(std::mem::size_of::<f64>())
+            }
             Value::Array(Array::String(values)) => {
                 let mut size = values
-                    .len()
+                    .capacity()
                     .saturating_mul(std::mem::size_of::<opentelemetry::StringValue>());
                 if size > limits.max_attribute_bytes {
                     return false;
@@ -910,6 +918,37 @@ mod tests {
         assert!(metric_labels_fit(&labels, limits));
         limits.max_attributes = 1;
         assert!(!metric_labels_fit(&labels, limits));
+    }
+
+    #[test]
+    fn metric_attribute_limit_counts_retained_array_capacity() {
+        let limits = OperationMetricBufferConfig {
+            max_attributes: 1,
+            max_attribute_bytes: 64,
+            ..Default::default()
+        };
+        let bools = Vec::<bool>::with_capacity(128);
+        let ints = Vec::<i64>::with_capacity(128);
+        let floats = Vec::<f64>::with_capacity(128);
+        let strings = Vec::<opentelemetry::StringValue>::with_capacity(128);
+        for array in [
+            Array::Bool(bools),
+            Array::I64(ints),
+            Array::F64(floats),
+            Array::String(strings),
+        ] {
+            // An empty array can still retain a large allocation in the queue.
+            assert!(!metric_labels_fit(
+                &[KeyValue::new("k", Value::Array(array))],
+                limits
+            ));
+        }
+        let mut small = Vec::<i64>::with_capacity(2);
+        small.push(42);
+        assert!(metric_labels_fit(
+            &[KeyValue::new("k", Value::Array(Array::I64(small)))],
+            limits
+        ));
     }
 
     #[test]

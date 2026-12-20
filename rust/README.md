@@ -150,7 +150,7 @@ For high-volume operation counters and duration histograms,
 `OperationMetrics::buffered` creates a bounded lock-free producer queue and a
 dedicated aggregation worker. Attach the returned metrics with
 `Operation::with_metrics`. `OperationMetricBufferConfig` limits the number of
-queued observations, batch size, attributes per observation and logical attribute bytes.
+queued observations, batch size, attributes per observation and attribute bytes, including retained array capacity.
 The worker drains a batch when the configured count is reached or the interval
 elapses; an unwind requests an immediate drain, and shutdown drains all accepted
 observations. Full, closed or oversized observations are dropped and counted. The worker
