@@ -966,6 +966,84 @@ mod tests {
         assert!(!queue.urgent.load(Ordering::Acquire));
     }
 
+    // Wait for a running worker without depending on a fixed scheduling delay.
+    fn wait_for_metric_queue(queue: &MetricQueue) {
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while !queue.records.is_empty() {
+            assert!(
+                Instant::now() < deadline,
+                "operation worker did not drain queued records"
+            );
+            thread::yield_now();
+        }
+    }
+
+    #[test]
+    fn operation_worker_drains_at_threshold_and_interval() {
+        let provider = SdkMeterProvider::default();
+        let meter = provider.meter("fixture");
+        let limits = OperationMetricBufferConfig {
+            queue_records: 4,
+            batch_records: 2,
+            interval: Duration::from_secs(5),
+            ..Default::default()
+        };
+        let (metrics, worker) =
+            OperationMetrics::buffered(&meter, "count", "duration", limits).unwrap();
+        let queue = Arc::clone(metrics.buffered.as_ref().unwrap());
+        queue.submit(1.0, Vec::new());
+        assert_eq!(queue.records.len(), 1);
+        queue.submit(1.0, Vec::new());
+        wait_for_metric_queue(&queue);
+        assert_eq!(worker.finish().unwrap().accepted, 2);
+
+        let limits = OperationMetricBufferConfig {
+            queue_records: 4,
+            batch_records: 2,
+            interval: Duration::from_millis(10),
+            ..Default::default()
+        };
+        let (metrics, worker) =
+            OperationMetrics::buffered(&meter, "count", "duration", limits).unwrap();
+        let queue = Arc::clone(metrics.buffered.as_ref().unwrap());
+        queue.submit(1.0, Vec::new());
+        wait_for_metric_queue(&queue);
+        assert_eq!(worker.finish().unwrap().accepted, 1);
+    }
+
+    #[test]
+    fn unwind_drains_partial_batches_without_waiting_for_interval() {
+        struct DuringUnwind(Arc<MetricQueue>);
+        impl Drop for DuringUnwind {
+            fn drop(&mut self) {
+                self.0.submit(1.0, Vec::new());
+            }
+        }
+        let provider = SdkMeterProvider::default();
+        let meter = provider.meter("fixture");
+        let limits = OperationMetricBufferConfig {
+            queue_records: 8,
+            batch_records: 4,
+            interval: Duration::from_secs(5),
+            ..Default::default()
+        };
+        let (metrics, worker) =
+            OperationMetrics::buffered(&meter, "count", "duration", limits).unwrap();
+        let queue = Arc::clone(metrics.buffered.as_ref().unwrap());
+        // The urgent record follows an incomplete batch and must not wait
+        // for the long timer or the normal count threshold.
+        for _ in 0..2 {
+            queue.submit(1.0, Vec::new());
+        }
+        let producer = Arc::clone(&queue);
+        let _ = std::panic::catch_unwind(AssertUnwindSafe(move || {
+            let _during_unwind = DuringUnwind(producer);
+            panic!("fixture");
+        }));
+        wait_for_metric_queue(&queue);
+        assert_eq!(worker.finish().unwrap().accepted, 3);
+    }
+
     #[test]
     fn metric_buffer_rejects_invalid_batch_thresholds() {
         let provider = SdkMeterProvider::default();
