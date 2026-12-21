@@ -35,6 +35,18 @@ struct CriticalSampler {
     delegate: Box<dyn opentelemetry_sdk::trace::ShouldSample>,
 }
 
+// Match Go's case-insensitive critical-name policy without allocating on the
+// common ASCII operation names. Empty fragments never select a span.
+#[cfg(feature = "otlp-core")]
+fn matches_critical_name(name: &str, fragment: &str) -> bool {
+    if fragment.is_empty() { return false; }
+    if name.is_ascii() && fragment.is_ascii() {
+        return name.as_bytes().windows(fragment.len())
+            .any(|window| window.eq_ignore_ascii_case(fragment.as_bytes()));
+    }
+    name.to_lowercase().contains(&fragment.to_lowercase())
+}
+
 #[cfg(feature = "otlp-core")]
 impl opentelemetry_sdk::trace::ShouldSample for CriticalSampler {
     fn should_sample(
@@ -50,7 +62,7 @@ impl opentelemetry_sdk::trace::ShouldSample for CriticalSampler {
             attribute.key.as_str() == "gotel.observation.retained"
                 && matches!(&attribute.value, opentelemetry::Value::Bool(true))
         });
-        if retained || self.names.iter().any(|part| name.contains(part)) {
+        if retained || self.names.iter().any(|part| matches_critical_name(name, part)) {
             opentelemetry_sdk::trace::ShouldSample::should_sample(
                 &Sampler::AlwaysOn,
                 parent,
@@ -118,6 +130,10 @@ mod sampling_tests {
             SamplingDecision::RecordAndSample
         );
         assert_eq!(sample("stonkpile.other"), SamplingDecision::Drop);
+        assert_eq!(sample("Stonkpile.TRADINGKERNEL.Native"), SamplingDecision::RecordAndSample);
+        assert!(!matches_critical_name("any operation", ""));
+        assert!(matches_critical_name("EXÉCUTION.operation", "exécution"));
+        assert!(!matches_critical_name("operation", "longer operation"));
         let retained = [KeyValue::new("gotel.observation.retained", true)];
         assert_eq!(
             sampler
@@ -382,8 +398,8 @@ pub struct ApplicationConfig {
     pub bypass_proxy: bool,
     /// Signals enabled by the host. All three are enabled by default.
     pub signals: OtlpSignals,
-    /// Span-name fragments that are always sampled; other spans use the SDK's
-    /// environment-configured sampler. Empty fragments are ignored.
+    /// Case-insensitive span-name fragments that are always sampled; other
+    /// spans use the SDK's configured sampler. Empty fragments are ignored.
     pub critical_span_names: Vec<String>,
     /// Optional resolved SDK sampler. When absent, standard OTEL environment
     /// configuration determines the sampler as before.

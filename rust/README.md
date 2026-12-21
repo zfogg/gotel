@@ -88,7 +88,7 @@ sampling and keeping records small when choosing limits. Hosts that configure
 signals independently can set ApplicationConfig::signals so disabled signals
 start no exporter workers. Enabled signals continue to export independently.
 Hosts may set `ApplicationConfig::critical_span_names` to sample matching
-spans regardless of the SDK sampler; other spans retain the SDK environment
+spans case-insensitively regardless of the SDK sampler; other spans retain the SDK environment
 policy. When this policy is enabled, a span with the boolean attribute
 `gotel.observation.retained` is sampled as well. Empty name fragments are ignored.
 
