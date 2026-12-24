@@ -336,6 +336,203 @@ fn start_drain(
     Ok(ProcessShutdown { done: receiver })
 }
 
+/// Access the providers registered by the process runtime.
+pub fn application() -> Option<&'static Application> {
+    APPLICATION.get()
+}
+
+/// Return whether process telemetry providers have been initialized.
+pub fn enabled() -> bool {
+    application().is_some()
+}
+
+/// Report whether a configured or default collector can be used for a short command.
+///
+/// Explicit application or OTEL endpoints bypass the probe. Only literal loopback
+/// defaults are probed; remote or nonliteral defaults are left to the exporter.
+/// Long-lived processes should start their providers without probing.
+pub fn collector_available(
+    config: &ApplicationConfig,
+    defaults: &[&str],
+    timeout: Duration,
+) -> bool {
+    use std::net::{IpAddr, SocketAddr, TcpStream};
+
+    if crate::otlp_env::sdk_disabled() {
+        return false;
+    }
+    if config.endpoint.is_some()
+        || crate::otlp_env::Signal::ALL
+            .iter()
+            .any(|signal| signal.has_setting("ENDPOINT"))
+    {
+        return true;
+    }
+    defaults.iter().any(|endpoint| {
+        let Ok(url) = url::Url::parse(endpoint) else {
+            return true;
+        };
+        let ip = match url.host() {
+            Some(url::Host::Ipv4(ip)) => IpAddr::V4(ip),
+            Some(url::Host::Ipv6(ip)) => IpAddr::V6(ip),
+            _ => return true,
+        };
+        if !ip.is_loopback() {
+            return true;
+        }
+        url.port_or_known_default().is_some_and(|port| {
+            TcpStream::connect_timeout(&SocketAddr::new(ip, port), timeout).is_ok()
+        })
+    })
+}
+
+/// Return a meter for the caller's instrumentation scope.
+pub fn meter(scope: &'static str) -> Option<Meter> {
+    Some(application()?.meter_provider().meter(scope))
+}
+
+/// Request a collection on the background worker after recording a metric window.
+/// A pending notification coalesces requests while the collector is busy.
+pub fn export_completed_windows() {
+    WINDOW_FLUSH_PENDING.store(true, Ordering::Release);
+    if let Ok(mailbox) = WINDOW_EXPORT.try_lock() {
+        if let Some(worker) = mailbox.as_ref() {
+            let _ = worker.sender.try_send(());
+        }
+    }
+}
+
+fn install_process_panic_hook() {
+    crate::delivery::install_panic_flush_hook(request_panic_flush);
+}
+
+// A panic must never wait for the exporter or a contended registry lock. The
+// atomic flag upgrades an already queued metric flush to a full drain.
+fn request_panic_flush() {
+    PANIC_FLUSH_PENDING.store(true, Ordering::Release);
+    if let Ok(mailbox) = WINDOW_EXPORT.try_lock() {
+        if let Some(worker) = mailbox.as_ref() {
+            mark_urgent(&worker.sender, &worker.urgent);
+        }
+    }
+}
+
+fn mark_urgent(sender: &mpsc::SyncSender<()>, urgent: &AtomicBool) {
+    urgent.store(true, Ordering::Release);
+    let _ = sender.try_send(());
+}
+
+/// A source-named operation with explicit parentage. Dropping an unfinished
+/// operation records cancellation, including dropped futures and room attempts.
+#[derive(Debug, Default)]
+pub struct Span(Option<Context>, Option<&'static str>);
+
+impl Span {
+    /// Start an internal span under the current context.
+    pub fn start(name: &'static str) -> Self {
+        Self::at(
+            name,
+            SpanKind::Internal,
+            &Context::current(),
+            SystemTime::now(),
+        )
+    }
+
+    /// Start a span at a supplied time with explicit parentage and kind.
+    pub fn at(name: &'static str, kind: SpanKind, parent: &Context, start: SystemTime) -> Self {
+        Self::build(name, kind, parent, start, Vec::new())
+    }
+
+    /// Start an internal span with at most ten valid links.
+    pub fn linked(name: &'static str, contexts: impl IntoIterator<Item = Context>) -> Self {
+        let links = contexts
+            .into_iter()
+            .filter_map(|context| {
+                let reference = context.span();
+                let span = reference.span_context();
+                span.is_valid()
+                    .then(|| Link::new(span.clone(), Vec::new(), 0))
+            })
+            .take(10)
+            .collect();
+        Self::build(
+            name,
+            SpanKind::Internal,
+            &Context::current(),
+            SystemTime::now(),
+            links,
+        )
+    }
+
+    fn build(
+        name: &'static str,
+        kind: SpanKind,
+        parent: &Context,
+        start: SystemTime,
+        links: Vec<Link>,
+    ) -> Self {
+        Self(
+            application().map(|app| {
+                let tracer = app.tracer_provider().tracer("gotel/process");
+                let span = tracer
+                    .span_builder(name)
+                    .with_kind(kind)
+                    .with_start_time(start)
+                    .with_links(links)
+                    .start_with_context(&tracer, parent);
+                parent.with_span(span)
+            }),
+            Some(name),
+        )
+    }
+
+    /// Return the span context, or the current context if telemetry is disabled.
+    pub fn context(&self) -> Context {
+        self.0.clone().unwrap_or_else(Context::current)
+    }
+
+    /// Set a source-owned attribute on the span.
+    pub fn attribute(&self, key: &'static str, value: impl Into<opentelemetry::Value>) {
+        if let Some(context) = &self.0 {
+            context.span().set_attribute(KeyValue::new(key, value));
+        }
+    }
+
+    /// End the span with an application outcome and optionally emit a correlated error log.
+    pub fn finish(mut self, outcome: &'static str, error: Option<&'static str>) {
+        if let Some(context) = self.0.take() {
+            let span = context.span();
+            span.set_attribute(KeyValue::new("outcome", outcome));
+            if let Some(error) = error {
+                span.set_attribute(KeyValue::new("error.type", error));
+                span.set_status(Status::error(error));
+                if let (Some(app), Some(event)) = (application(), self.1) {
+                    let logger = app.logger_provider().logger("gotel/process");
+                    instrumentation::emit_event(
+                        &logger,
+                        &context,
+                        Severity::Error,
+                        event,
+                        error,
+                        &[KeyValue::new("error.type", error)],
+                    );
+                }
+            }
+            span.end();
+        }
+    }
+}
+
+impl Drop for Span {
+    fn drop(&mut self) {
+        if let Some(context) = self.0.take() {
+            let span = context.span();
+            span.set_attribute(KeyValue::new("outcome", "cancelled"));
+            span.end();
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
@@ -615,202 +812,5 @@ mod tests {
         assert!(urgent.swap(false, Ordering::AcqRel));
         assert!(receiver.try_recv().is_ok());
         assert!(receiver.try_recv().is_err());
-    }
-}
-
-/// Access the providers registered by the process runtime.
-pub fn application() -> Option<&'static Application> {
-    APPLICATION.get()
-}
-
-/// Return whether process telemetry providers have been initialized.
-pub fn enabled() -> bool {
-    application().is_some()
-}
-
-/// Report whether a configured or default collector can be used for a short command.
-///
-/// Explicit application or OTEL endpoints bypass the probe. Only literal loopback
-/// defaults are probed; remote or nonliteral defaults are left to the exporter.
-/// Long-lived processes should start their providers without probing.
-pub fn collector_available(
-    config: &ApplicationConfig,
-    defaults: &[&str],
-    timeout: Duration,
-) -> bool {
-    use std::net::{IpAddr, SocketAddr, TcpStream};
-
-    if crate::otlp_env::sdk_disabled() {
-        return false;
-    }
-    if config.endpoint.is_some()
-        || crate::otlp_env::Signal::ALL
-            .iter()
-            .any(|signal| signal.has_setting("ENDPOINT"))
-    {
-        return true;
-    }
-    defaults.iter().any(|endpoint| {
-        let Ok(url) = url::Url::parse(endpoint) else {
-            return true;
-        };
-        let ip = match url.host() {
-            Some(url::Host::Ipv4(ip)) => IpAddr::V4(ip),
-            Some(url::Host::Ipv6(ip)) => IpAddr::V6(ip),
-            _ => return true,
-        };
-        if !ip.is_loopback() {
-            return true;
-        }
-        url.port_or_known_default().is_some_and(|port| {
-            TcpStream::connect_timeout(&SocketAddr::new(ip, port), timeout).is_ok()
-        })
-    })
-}
-
-/// Return a meter for the caller's instrumentation scope.
-pub fn meter(scope: &'static str) -> Option<Meter> {
-    Some(application()?.meter_provider().meter(scope))
-}
-
-/// Request a collection on the background worker after recording a metric window.
-/// A pending notification coalesces requests while the collector is busy.
-pub fn export_completed_windows() {
-    WINDOW_FLUSH_PENDING.store(true, Ordering::Release);
-    if let Ok(mailbox) = WINDOW_EXPORT.try_lock() {
-        if let Some(worker) = mailbox.as_ref() {
-            let _ = worker.sender.try_send(());
-        }
-    }
-}
-
-fn install_process_panic_hook() {
-    crate::delivery::install_panic_flush_hook(request_panic_flush);
-}
-
-// A panic must never wait for the exporter or a contended registry lock. The
-// atomic flag upgrades an already queued metric flush to a full drain.
-fn request_panic_flush() {
-    PANIC_FLUSH_PENDING.store(true, Ordering::Release);
-    if let Ok(mailbox) = WINDOW_EXPORT.try_lock() {
-        if let Some(worker) = mailbox.as_ref() {
-            mark_urgent(&worker.sender, &worker.urgent);
-        }
-    }
-}
-
-fn mark_urgent(sender: &mpsc::SyncSender<()>, urgent: &AtomicBool) {
-    urgent.store(true, Ordering::Release);
-    let _ = sender.try_send(());
-}
-
-/// A source-named operation with explicit parentage. Dropping an unfinished
-/// operation records cancellation, including dropped futures and room attempts.
-#[derive(Debug, Default)]
-pub struct Span(Option<Context>, Option<&'static str>);
-
-impl Span {
-    /// Start an internal span under the current context.
-    pub fn start(name: &'static str) -> Self {
-        Self::at(
-            name,
-            SpanKind::Internal,
-            &Context::current(),
-            SystemTime::now(),
-        )
-    }
-
-    /// Start a span at a supplied time with explicit parentage and kind.
-    pub fn at(name: &'static str, kind: SpanKind, parent: &Context, start: SystemTime) -> Self {
-        Self::build(name, kind, parent, start, Vec::new())
-    }
-
-    /// Start an internal span with at most ten valid links.
-    pub fn linked(name: &'static str, contexts: impl IntoIterator<Item = Context>) -> Self {
-        let links = contexts
-            .into_iter()
-            .filter_map(|context| {
-                let reference = context.span();
-                let span = reference.span_context();
-                span.is_valid()
-                    .then(|| Link::new(span.clone(), Vec::new(), 0))
-            })
-            .take(10)
-            .collect();
-        Self::build(
-            name,
-            SpanKind::Internal,
-            &Context::current(),
-            SystemTime::now(),
-            links,
-        )
-    }
-
-    fn build(
-        name: &'static str,
-        kind: SpanKind,
-        parent: &Context,
-        start: SystemTime,
-        links: Vec<Link>,
-    ) -> Self {
-        Self(
-            application().map(|app| {
-                let tracer = app.tracer_provider().tracer("gotel/process");
-                let span = tracer
-                    .span_builder(name)
-                    .with_kind(kind)
-                    .with_start_time(start)
-                    .with_links(links)
-                    .start_with_context(&tracer, parent);
-                parent.with_span(span)
-            }),
-            Some(name),
-        )
-    }
-
-    /// Return the span context, or the current context if telemetry is disabled.
-    pub fn context(&self) -> Context {
-        self.0.clone().unwrap_or_else(Context::current)
-    }
-
-    /// Set a source-owned attribute on the span.
-    pub fn attribute(&self, key: &'static str, value: impl Into<opentelemetry::Value>) {
-        if let Some(context) = &self.0 {
-            context.span().set_attribute(KeyValue::new(key, value));
-        }
-    }
-
-    /// End the span with an application outcome and optionally emit a correlated error log.
-    pub fn finish(mut self, outcome: &'static str, error: Option<&'static str>) {
-        if let Some(context) = self.0.take() {
-            let span = context.span();
-            span.set_attribute(KeyValue::new("outcome", outcome));
-            if let Some(error) = error {
-                span.set_attribute(KeyValue::new("error.type", error));
-                span.set_status(Status::error(error));
-                if let (Some(app), Some(event)) = (application(), self.1) {
-                    let logger = app.logger_provider().logger("gotel/process");
-                    instrumentation::emit_event(
-                        &logger,
-                        &context,
-                        Severity::Error,
-                        event,
-                        error,
-                        &[KeyValue::new("error.type", error)],
-                    );
-                }
-            }
-            span.end();
-        }
-    }
-}
-
-impl Drop for Span {
-    fn drop(&mut self) {
-        if let Some(context) = self.0.take() {
-            let span = context.span();
-            span.set_attribute(KeyValue::new("outcome", "cancelled"));
-            span.end();
-        }
     }
 }
