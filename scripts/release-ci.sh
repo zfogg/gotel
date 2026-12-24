@@ -24,6 +24,7 @@ cxx_compiler=clang++-23
 if [[ "$os" == macos ]]; then
   compiler="$(brew --prefix llvm)/bin/clang"
   cxx_compiler="$(brew --prefix llvm)/bin/clang++"
+  export SQLite3_ROOT="$(brew --prefix sqlite)"
   export OPENSSL_ROOT_DIR="$(brew --prefix openssl@3)"
   osx_args=(-DCMAKE_OSX_DEPLOYMENT_TARGET=14.0)
 fi

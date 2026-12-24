@@ -57,12 +57,19 @@ jobs:
         run: uv pip install --system -r c/tests/requirements-grpc.txt
       - name: Install Linux dependencies
         if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y clang cmake ninja-build libsqlite3-dev libssl-dev python3
+        run: sudo apt-get update && sudo apt-get install -y clang cmake ninja-build libsqlite3-dev libssl-dev libpcre2-dev python3
       - name: Install macOS dependencies
         if: runner.os == 'macOS'
-        run: brew install llvm ninja openssl@3 sqlite
+        run: brew install llvm ninja openssl@3 sqlite pcre2
       - uses: ilammy/msvc-dev-cmd@v1
         if: runner.os == 'Windows'
+      - name: Install LLVM for the MSVC standard library
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          choco upgrade llvm -y --no-progress
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          "$env:ProgramFiles\LLVM\bin" >> $env:GITHUB_PATH
       - name: Install Windows native dependencies
         if: runner.os == 'Windows'
         shell: pwsh
@@ -74,6 +81,7 @@ jobs:
           if [[ '${{ matrix.library }}' == shared ]]; then shared=ON; else shared=OFF; fi
           if [[ '${{ runner.os }}' == macOS ]]; then
             export PATH="$(brew --prefix llvm)/bin:$PATH"
+            export SQLite3_ROOT="$(brew --prefix sqlite)"
             export OPENSSL_ROOT_DIR="$(brew --prefix openssl@3)"
           fi
           config='${{ matrix.config }}'
@@ -92,13 +100,19 @@ jobs:
             -DCMAKE_C_COMPILER=clang-cl -DCMAKE_BUILD_TYPE=Debug `
             -DPython3_EXECUTABLE="$((Get-Command python).Source)" `
             -DCMAKE_TOOLCHAIN_FILE="$env:VCPKG_INSTALLATION_ROOT/scripts/buildsystems/vcpkg.cmake" `
-            -DBUILD_SHARED_LIBS=$shared -DGOTEL_BUILD_TESTS=ON `
+            "-DBUILD_SHARED_LIBS=$shared" -DGOTEL_BUILD_TESTS=ON `
             -DGOTEL_WITH_SQLITE=${{ matrix.sqlite }} -DGOTEL_WITH_GRPC=${{ matrix.grpc }}
       - run: cmake --build c/build --parallel 4
       - run: ctest --test-dir c/build --output-on-failure --parallel 4
       - name: Verify gRPC release ZIP contents
         if: matrix.grpc == 'ON'
-        run: python scripts/test_package_release.py c/build ${{ matrix.library }}
+        shell: bash
+        run: |
+          if [[ "${{ runner.os }}" == macOS ]]; then
+            export OPENSSL_ROOT_DIR="$(brew --prefix openssl@3)"
+            export SQLite3_ROOT="$(brew --prefix sqlite)"
+          fi
+          python scripts/test_package_release.py c/build ${{ matrix.library }}
 
   gotel-sanitizer:
     runs-on: ubuntu-latest

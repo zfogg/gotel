@@ -56,7 +56,7 @@ def add_release_metadata(
         cxx_library = "libgotel_cxx.a" if linkage == "static" else "libgotel_cxx.so"
     imported_kind = "STATIC" if linkage == "static" else "SHARED"
     cmake = f'''# Self-contained gotel release package.
-get_filename_component(_gotel_root "${{CMAKE_CURRENT_LIST_DIR}}/../.." ABSOLUTE)
+get_filename_component(_gotel_root "${{CMAKE_CURRENT_LIST_DIR}}/../../.." ABSOLUTE)
 if(NOT TARGET gotel::gotel)
   add_library(gotel::gotel {imported_kind} IMPORTED GLOBAL)
   set_target_properties(gotel::gotel PROPERTIES
@@ -70,6 +70,17 @@ if(NOT TARGET gotel::cxx)
     IMPORTED_LOCATION "${{_gotel_root}}/lib/{cxx_library}"
     INTERFACE_INCLUDE_DIRECTORIES "${{_gotel_root}}/include")
   target_link_libraries(gotel::cxx INTERFACE gotel::gotel)
+  if("{linkage}" STREQUAL "static")
+    target_compile_definitions(gotel::gotel INTERFACE GOTEL_STATIC)
+    target_compile_definitions(gotel::cxx INTERFACE GOTEL_CXX_STATIC)
+    foreach(dep IN ITEMS otlp_c nghttp2 sequel sequel_utf8proc)
+      target_link_libraries(gotel::gotel INTERFACE
+        "${{_gotel_root}}/lib/${{CMAKE_STATIC_LIBRARY_PREFIX}}${{dep}}${{CMAKE_STATIC_LIBRARY_SUFFIX}}")
+    endforeach()
+  elseif(WIN32)
+    set_property(TARGET gotel::gotel PROPERTY IMPORTED_IMPLIB "${{_gotel_root}}/lib/gotel.lib")
+    set_property(TARGET gotel::cxx PROPERTY IMPORTED_IMPLIB "${{_gotel_root}}/lib/gotel_cxx.lib")
+  endif()
 endif()
 '''
     version_match = re.search(
@@ -79,7 +90,7 @@ endif()
     if version_match is None:
         raise ValueError("unable to determine gotel C version")
     version = version_match.group(1)
-    pc = f'''prefix=${{pcfiledir}}/../..
+    pc = f"""prefix=${{pcfiledir}}/../..
 libdir=${{prefix}}/lib
 includedir=${{prefix}}/include
 
@@ -88,13 +99,14 @@ Description: OpenTelemetry C library
 Version: {version}
 Libs: -L${{libdir}} -lgotel
 Cflags: -I${{includedir}}
-'''
+"""
     archive.writestr(f"{name}/lib/cmake/gotel/gotelConfig.cmake", cmake)
     archive.writestr(f"{name}/lib/pkgconfig/gotel.pc", pc)
     archive.writestr(
         f"{name}/lib/pkgconfig/gotel-cxx.pc",
-        pc.replace("Name: gotel", "Name: gotel-cxx", 1)
-        .replace("-lgotel\n", f"-l{cxx_library}\n", 1),
+        pc.replace("Name: gotel", "Name: gotel-cxx", 1).replace(
+            "-lgotel\n", "-lgotel_cxx -lgotel\n", 1
+        ),
     )
 
 
@@ -135,7 +147,9 @@ def package_c(
             build / "src" / ("gotel.lib" if system == "Windows" else "libgotel.a")
         ]
         gotel_libs.append(
-            build / "src" / ("gotel_cxx.lib" if system == "Windows" else "libgotel_cxx.a")
+            build
+            / "src"
+            / ("gotel_cxx.lib" if system == "Windows" else "libgotel_cxx.a")
         )
         gotel_libs.append(
             dependency_cache
@@ -166,7 +180,7 @@ def package_c(
         gotel_libs.extend(sequel_build / name for name in ("sequel.dll", "sequel.lib"))
     else:
         extension = ".dylib" if system == "Darwin" else ".so"
-        pattern = "libgotel*.dylib" if system == "Darwin" else "libgotel.so*"
+        pattern = "libgotel.*dylib" if system == "Darwin" else "libgotel.so*"
         gotel_libs = sorted((build / "src").glob(pattern))
         if not gotel_libs:
             raise FileNotFoundError(build / "src" / f"libgotel{extension}")
@@ -175,7 +189,25 @@ def package_c(
         if not sequel_libs:
             raise FileNotFoundError(sequel_build / f"libsequel{extension}")
         gotel_libs.extend(sequel_libs)
-        gotel_libs.extend(sorted((build / "src").glob("libgotel_cxx*.dylib" if system == "Darwin" else "libgotel_cxx.so*")))
+        gotel_libs.extend(
+            sorted(
+                (build / "src").glob(
+                    "libgotel_cxx*.dylib" if system == "Darwin" else "libgotel_cxx.so*"
+                )
+            )
+        )
+    if linkage == "shared":
+        for directory, stem in (
+            (dependency_cache / "otlp_c-build", "otlp_c"),
+            (build / "vendor" / "utf8proc", "utf8proc"),
+        ):
+            if system == "Windows":
+                gotel_libs.append(directory / f"{stem}.dll")
+            else:
+                pattern = (
+                    f"lib{stem}.*dylib" if system == "Darwin" else f"lib{stem}.so*"
+                )
+                gotel_libs.extend(sorted(directory.glob(pattern)))
     with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as archive:
         for source, destination in (
             (ROOT / "LICENSE", "LICENSE"),
@@ -204,12 +236,16 @@ def package_c(
                     source,
                 )
             add_file(archive, source, f"{name}/lib/{source.name}")
-        for prefix, directory in (
-            ("include/gotel", ROOT / "c" / "include" / "gotel"),
-            ("include/gotel", ROOT / "c" / "cxx" / "include" / "gotel"),
-            ("include/otlp-c", otlp_source / "include" / "otlp-c"),
+        for prefix, directory, pattern in (
+            ("include/gotel", ROOT / "c" / "include" / "gotel", "*.h"),
+            (
+                "include/gotel",
+                ROOT / "c" / "src" / "cxx" / "include" / "gotel",
+                "*.hpp",
+            ),
+            ("include/otlp-c", otlp_source / "include" / "otlp-c", "*.h"),
         ):
-            headers = sorted(directory.rglob("*.h"))
+            headers = sorted(directory.rglob(pattern))
             if not headers:
                 raise FileNotFoundError(f"no headers in {directory}")
             for source in headers:

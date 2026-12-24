@@ -6,8 +6,8 @@ foreach ($linkage in @('static', 'shared')) {
     -DCMAKE_BUILD_TYPE=Release `
     -DPython3_EXECUTABLE="$((Get-Command python).Source)" `
     -DCMAKE_TOOLCHAIN_FILE="$env:VCPKG_INSTALLATION_ROOT/scripts/buildsystems/vcpkg.cmake" `
-    -DVCPKG_TARGET_TRIPLET="$env:VCPKG_TRIPLET" `
-    -DBUILD_SHARED_LIBS=$shared -DGOTEL_BUILD_TESTS=ON -DGOTEL_WITH_SQLITE=ON -DGOTEL_WITH_GRPC=ON -DSEQUEL_BUILD_CXX=OFF
+    "-DVCPKG_TARGET_TRIPLET=$env:VCPKG_TRIPLET" `
+    "-DBUILD_SHARED_LIBS=$shared" -DGOTEL_BUILD_TESTS=ON -DGOTEL_WITH_SQLITE=ON -DGOTEL_WITH_GRPC=ON -DSEQUEL_BUILD_CXX=OFF
   if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
   cmake --build $build --parallel 4
   if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
