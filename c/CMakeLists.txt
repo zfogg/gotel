@@ -52,10 +52,15 @@ include(cmake/TextDependencies.cmake)
 
 # SQL processing is owned by sequel; allow an existing target or FetchContent override.
 if(NOT TARGET sequel::sequel)
+  # Gotel only links Sequel's C API. Its optional C++ facade requires C++2d.
+  option(SEQUEL_BUILD_CXX "Build Sequel's C++ facade" OFF)
   FetchContent_Declare(sequel
     GIT_REPOSITORY https://github.com/zfogg/sequel.git
     GIT_TAG b1928bab2fc364ca5999bdb90ae2df25618c1621)
   FetchContent_MakeAvailable(sequel)
+  if(NOT FETCHCONTENT_SOURCE_DIR_SEQUEL)
+    include(cmake/Sequel.cmake)
+  endif()
 endif()
 
 # gotel uses otlp-c's internal attribute and TLS helpers. Keep otlp-c in the
