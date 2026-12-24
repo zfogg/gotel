@@ -2,8 +2,12 @@ use crate::Application;
 use opentelemetry_sdk::error::{OTelSdkError, OTelSdkResult};
 use std::{
     cell::Cell,
-    panic::{AssertUnwindSafe, catch_unwind},
-    sync::{Arc, Mutex, OnceLock, RwLock, atomic::{AtomicBool, Ordering}, mpsc::{self, Receiver, RecvTimeoutError, TryRecvError, TrySendError}},
+    panic::{catch_unwind, AssertUnwindSafe},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc::{self, Receiver, RecvTimeoutError, TryRecvError, TrySendError},
+        Arc, Mutex, OnceLock, RwLock,
+    },
     thread,
     time::Duration,
 };
@@ -26,7 +30,9 @@ fn may_notify_after_panic() -> bool {
 // after ending their span so an early hook-triggered flush cannot miss it.
 pub(crate) fn notify_after_unwind() {
     if may_notify_after_panic() {
-        if let Some(notify) = PANIC_NOTIFICATION.get() { notify(); }
+        if let Some(notify) = PANIC_NOTIFICATION.get() {
+            notify();
+        }
     }
 }
 
@@ -36,9 +42,9 @@ pub(crate) fn guarded_delivery(
 ) -> OTelSdkResult {
     let previous = FLUSHING.with(|state| state.replace(true));
     let result = catch_unwind(AssertUnwindSafe(deliver)).unwrap_or_else(|_| {
-        Err(OTelSdkError::InternalFailure(
-            format!("telemetry provider panicked during {operation}"),
-        ))
+        Err(OTelSdkError::InternalFailure(format!(
+            "telemetry provider panicked during {operation}"
+        )))
     });
     FLUSHING.with(|state| state.set(previous));
     result
@@ -54,9 +60,9 @@ pub(crate) fn join_or_deliver<'scope>(
 ) -> OTelSdkResult {
     match worker {
         Ok(worker) => worker.join().unwrap_or_else(|_| {
-            Err(OTelSdkError::InternalFailure(
-                format!("telemetry worker panicked during {operation}"),
-            ))
+            Err(OTelSdkError::InternalFailure(format!(
+                "telemetry worker panicked during {operation}"
+            )))
         }),
         Err(_) => guarded_delivery(operation, fallback),
     }
@@ -82,11 +88,15 @@ fn run_flush_worker(
         };
         let pending = urgent.swap(false, Ordering::AcqRel);
         if notification || pending {
-            if let Err(error) = guarded_delivery("flush", &mut flush) { result = Err(error); }
+            if let Err(error) = guarded_delivery("flush", &mut flush) {
+                result = Err(error);
+            }
         }
     }
     if urgent.swap(false, Ordering::AcqRel) {
-        if let Err(error) = guarded_delivery("final flush", &mut flush) { result = Err(error); }
+        if let Err(error) = guarded_delivery("final flush", &mut flush) {
+            result = Err(error);
+        }
     }
     result
 }
@@ -115,7 +125,9 @@ impl ShutdownStartError {
 
 impl std::fmt::Debug for ShutdownStartError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("ShutdownStartError").field("error", &self.error).finish_non_exhaustive()
+        f.debug_struct("ShutdownStartError")
+            .field("error", &self.error)
+            .finish_non_exhaustive()
     }
 }
 
@@ -126,7 +138,9 @@ impl std::fmt::Display for ShutdownStartError {
 }
 
 impl std::error::Error for ShutdownStartError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> { Some(&self.error) }
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.error)
+    }
 }
 
 /// A drain coordinator could not start; the caller still owns its worker.
@@ -137,12 +151,16 @@ pub struct DrainStartError<T> {
 
 impl<T> DrainStartError<T> {
     /// Recover the spawn error and worker for retry or synchronous draining.
-    pub fn into_parts(self) -> (std::io::Error, T) { (self.error, self.worker) }
+    pub fn into_parts(self) -> (std::io::Error, T) {
+        (self.error, self.worker)
+    }
 }
 
 impl<T> std::fmt::Debug for DrainStartError<T> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("DrainStartError").field("error", &self.error).finish_non_exhaustive()
+        f.debug_struct("DrainStartError")
+            .field("error", &self.error)
+            .finish_non_exhaustive()
     }
 }
 
@@ -153,7 +171,9 @@ impl<T> std::fmt::Display for DrainStartError<T> {
 }
 
 impl<T> std::error::Error for DrainStartError<T> {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> { Some(&self.error) }
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.error)
+    }
 }
 
 pub(crate) fn start_owned<T: Send + 'static>(
@@ -162,7 +182,10 @@ pub(crate) fn start_owned<T: Send + 'static>(
     drain: impl FnOnce(T) + Send + 'static,
 ) -> Result<(), DrainStartError<T>> {
     start_owned_with(worker, drain, |task| {
-        thread::Builder::new().name(name.into()).spawn(task).map(|_| ())
+        thread::Builder::new()
+            .name(name.into())
+            .spawn(task)
+            .map(|_| ())
     })
 }
 
@@ -174,15 +197,21 @@ fn start_owned_with<T: Send + 'static>(
     let retained = Arc::new(Mutex::new(Some(worker)));
     let worker_slot = Arc::clone(&retained);
     let task = Box::new(move || {
-        let worker = worker_slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
-            .take().expect("drain worker has one owner");
+        let worker = worker_slot
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take()
+            .expect("drain worker has one owner");
         drain(worker);
     });
     match spawn(task) {
         Ok(()) => Ok(()),
         Err(error) => {
-            let worker = retained.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
-                .take().expect("failed drain spawn retains its worker");
+            let worker = retained
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .take()
+                .expect("failed drain spawn retains its worker");
             Err(DrainStartError { error, worker })
         }
     }
@@ -233,7 +262,10 @@ pub struct FlushSignal {
 impl FlushSignal {
     /// Reuse an existing panic flag while retaining a replaceable worker wake.
     pub fn with_request_flag(urgent: Arc<AtomicBool>) -> Self {
-        Self { urgent, ..Self::default() }
+        Self {
+            urgent,
+            ..Self::default()
+        }
     }
 
     /// Request a flush without waiting. Returns true when this request sets a
@@ -244,7 +276,9 @@ impl FlushSignal {
             // Panic and producer paths never wait for attachment or export.
             // A missed wake remains visible to the worker's periodic check.
             if let Ok(slot) = self.wake.try_read() {
-                if let Some((_, sender)) = slot.as_ref() { let _ = sender.try_send(FlushMessage::Wake); }
+                if let Some((_, sender)) = slot.as_ref() {
+                    let _ = sender.try_send(FlushMessage::Wake);
+                }
             }
         }
         first
@@ -263,6 +297,7 @@ pub enum FlushRequest {
 }
 
 impl FlushWorker {
+    /// Start a failure-flush worker with its own request flag.
     pub fn new(app: &Application) -> std::io::Result<Self> {
         Self::with_request_flag(app, Arc::new(AtomicBool::new(false)))
     }
@@ -272,8 +307,15 @@ impl FlushWorker {
     /// A replacement can attach after the previous worker has exited, including
     /// after an unfinished handle is dropped and its worker drains in the background.
     pub fn with_signal(app: &Application, signal: &FlushSignal) -> std::io::Result<Self> {
-        if signal.attached.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).is_err() {
-            return Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, "flush signal already has a worker"));
+        if signal
+            .attached
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                "flush signal already has a worker",
+            ));
         }
         let attachment = FlushAttachment(Arc::clone(&signal.attached));
         let app = app.background_copy();
@@ -287,12 +329,22 @@ impl FlushWorker {
             })?;
         let token = Arc::new(());
         {
-            let mut slot = signal.wake.write().unwrap_or_else(|poisoned| poisoned.into_inner());
+            let mut slot = signal
+                .wake
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             *slot = Some((Arc::clone(&token), sender.clone()));
         }
         // A panic can arrive before attachment. Wake the new worker if so.
-        if signal.urgent.load(Ordering::Acquire) { let _ = sender.try_send(FlushMessage::Wake); }
-        Ok(Self { sender: Some(sender), worker: Some(worker), signal: signal.clone(), token })
+        if signal.urgent.load(Ordering::Acquire) {
+            let _ = sender.try_send(FlushMessage::Wake);
+        }
+        Ok(Self {
+            sender: Some(sender),
+            worker: Some(worker),
+            signal: signal.clone(),
+            token,
+        })
     }
 
     /// Share a coalescing flag with panic hooks or other nonblocking producers.
@@ -309,8 +361,15 @@ impl FlushWorker {
     }
 
     fn detach(&self) {
-        let mut slot = self.signal.wake.write().unwrap_or_else(|poisoned| poisoned.into_inner());
-        if slot.as_ref().is_some_and(|(token, _)| Arc::ptr_eq(token, &self.token)) {
+        let mut slot = self
+            .signal
+            .wake
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if slot
+            .as_ref()
+            .is_some_and(|(token, _)| Arc::ptr_eq(token, &self.token))
+        {
             *slot = None;
         }
     }
@@ -333,7 +392,7 @@ impl FlushWorker {
                 // explicit request is not lost even if that wake is consumed.
                 self.signal.request();
                 FlushRequest::Coalesced
-            },
+            }
             Err(TrySendError::Disconnected(_)) => FlushRequest::Stopped,
         }
     }
@@ -358,7 +417,8 @@ impl FlushWorker {
     /// Stop producers before calling this method and wait for completion
     /// before shutting down the providers.
     pub fn begin_finish(self) -> std::io::Result<Flush> {
-        self.try_begin_finish().map_err(|failure| failure.into_parts().0)
+        self.try_begin_finish()
+            .map_err(|failure| failure.into_parts().0)
     }
 
     /// Start a drain without waiting, returning the worker on spawn failure.
@@ -461,8 +521,10 @@ impl Shutdown {
 
     pub(crate) fn try_start(app: Application) -> Result<Self, ShutdownStartError> {
         Self::try_start_with(app, |task| {
-            thread::Builder::new().name("gotel-shutdown".into())
-                .spawn(task).map(|_| ())
+            thread::Builder::new()
+                .name("gotel-shutdown".into())
+                .spawn(task)
+                .map(|_| ())
         })
     }
 
@@ -474,15 +536,21 @@ impl Shutdown {
         let retained = Arc::new(Mutex::new(Some(app)));
         let worker_slot = Arc::clone(&retained);
         let task = Box::new(move || {
-            let app = worker_slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
-                .take().expect("shutdown application is owned by one worker");
+            let app = worker_slot
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .take()
+                .expect("shutdown application is owned by one worker");
             let _ = report.send(guarded_delivery("shutdown coordinator", || app.shutdown()));
         });
         match spawn(task) {
             Ok(()) => Ok(Self { done }),
             Err(error) => {
-                let application = retained.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
-                    .take().expect("failed worker spawn retains its application");
+                let application = retained
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .take()
+                    .expect("failed worker spawn retains its application");
                 Err(ShutdownStartError { error, application })
             }
         }
@@ -549,8 +617,10 @@ impl DeliveryConfig {
     }
 
     fn timeout_for_setting(self, has_otel_timeout: bool) -> Option<Duration> {
-        self.request_timeout.or_else(|| {
-            if has_otel_timeout { None } else { self.default_request_timeout }
+        self.request_timeout.or(if has_otel_timeout {
+            None
+        } else {
+            self.default_request_timeout
         })
     }
 
@@ -594,7 +664,8 @@ mod tests {
         guarded_delivery("fixture", || {
             assert!(!may_notify_after_panic());
             Ok(())
-        }).unwrap();
+        })
+        .unwrap();
         assert!(may_notify_after_panic());
     }
 
@@ -638,10 +709,16 @@ mod tests {
         let config = DeliveryConfig::default().with_default_request_timeout(fallback);
         assert_eq!(config.timeout_for_setting(false), Some(fallback));
         assert_eq!(config.timeout_for_setting(true), None);
-        let configured = DeliveryConfig { request_timeout: Some(explicit), ..config };
+        let configured = DeliveryConfig {
+            request_timeout: Some(explicit),
+            ..config
+        };
         assert_eq!(configured.timeout_for_setting(false), Some(explicit));
         assert_eq!(configured.timeout_for_setting(true), Some(explicit));
-        assert!(DeliveryConfig::default().with_default_request_timeout(Duration::ZERO).validate().is_err());
+        assert!(DeliveryConfig::default()
+            .with_default_request_timeout(Duration::ZERO)
+            .validate()
+            .is_err());
     }
 
     use super::*;
@@ -658,8 +735,9 @@ mod tests {
             "recoverable-shutdown",
             SdkTracerProvider::builder().build(),
             SdkMeterProvider::default(),
-            SdkLoggerProvider::default(),
-        ).unwrap();
+            SdkLoggerProvider::builder().build(),
+        )
+        .unwrap();
         let failure = match Shutdown::try_start_with(app, |task| {
             drop(task);
             Err(std::io::Error::other("thread creation fixture"))
@@ -669,26 +747,42 @@ mod tests {
         };
         let (error, app) = failure.into_parts();
         assert_eq!(error.kind(), std::io::ErrorKind::Other);
-        app.try_begin_shutdown().unwrap().wait(Duration::from_secs(1)).unwrap();
+        app.try_begin_shutdown()
+            .unwrap()
+            .wait(Duration::from_secs(1))
+            .unwrap();
     }
 
     #[test]
     fn failed_flush_drain_spawn_returns_worker_for_retry() {
         let app = Application::with_providers(
-            "recoverable-flush", SdkTracerProvider::builder().build(),
-            SdkMeterProvider::default(), SdkLoggerProvider::default(),
-        ).unwrap();
+            "recoverable-flush",
+            SdkTracerProvider::builder().build(),
+            SdkMeterProvider::default(),
+            SdkLoggerProvider::builder().build(),
+        )
+        .unwrap();
         let worker = FlushWorker::new(&app).unwrap();
         worker.request();
-        let failure = match start_owned_with(worker, |worker| { let _ = worker.finish(); }, |task| {
-            drop(task);
-            Err(std::io::Error::other("thread creation fixture"))
-        }) {
+        let failure = match start_owned_with(
+            worker,
+            |worker| {
+                let _ = worker.finish();
+            },
+            |task| {
+                drop(task);
+                Err(std::io::Error::other("thread creation fixture"))
+            },
+        ) {
             Ok(()) => panic!("failed spawn unexpectedly started"),
             Err(failure) => failure,
         };
         let (_, worker) = failure.into_parts();
-        worker.try_begin_finish().unwrap().wait(Duration::from_secs(1)).unwrap();
+        worker
+            .try_begin_finish()
+            .unwrap()
+            .wait(Duration::from_secs(1))
+            .unwrap();
         app.shutdown().unwrap();
     }
 
@@ -696,23 +790,42 @@ mod tests {
     fn failed_metric_drain_spawn_returns_worker_with_accepted_data() {
         use opentelemetry::{metrics::MeterProvider, trace::SpanKind};
         let app = Application::with_providers(
-            "recoverable-metrics", SdkTracerProvider::builder().build(),
-            SdkMeterProvider::default(), SdkLoggerProvider::default(),
-        ).unwrap();
+            "recoverable-metrics",
+            SdkTracerProvider::builder().build(),
+            SdkMeterProvider::default(),
+            SdkLoggerProvider::builder().build(),
+        )
+        .unwrap();
         let (metrics, worker) = crate::OperationMetrics::buffered(
-            &app.meter_provider().meter("fixture"), "count", "duration", Default::default(),
-        ).unwrap();
+            &app.meter_provider().meter("fixture"),
+            "count",
+            "duration",
+            Default::default(),
+        )
+        .unwrap();
         app.operation(&opentelemetry::Context::new(), "work", SpanKind::Internal)
-            .unwrap().with_metrics(&metrics, Vec::new()).finish(crate::Outcome::Success, None);
-        let failure = match start_owned_with(worker, |worker| { let _ = worker.finish(); }, |task| {
-            drop(task);
-            Err(std::io::Error::other("thread creation fixture"))
-        }) {
+            .unwrap()
+            .with_metrics(&metrics, Vec::new())
+            .finish(crate::Outcome::Success, None);
+        let failure = match start_owned_with(
+            worker,
+            |worker| {
+                let _ = worker.finish();
+            },
+            |task| {
+                drop(task);
+                Err(std::io::Error::other("thread creation fixture"))
+            },
+        ) {
             Ok(()) => panic!("failed spawn unexpectedly started"),
             Err(failure) => failure,
         };
         let (_, worker) = failure.into_parts();
-        let stats = worker.try_begin_finish().unwrap().wait(Duration::from_secs(1)).unwrap();
+        let stats = worker
+            .try_begin_finish()
+            .unwrap()
+            .wait(Duration::from_secs(1))
+            .unwrap();
         assert_eq!(stats.accepted, 1);
         assert_eq!(stats.dropped, 0);
         app.shutdown().unwrap();
@@ -747,17 +860,30 @@ mod tests {
         sender.try_send(FlushMessage::Wake).unwrap();
         drop(sender);
         let mut calls = 0;
-        run_flush_worker(receiver, &AtomicBool::new(false), || { calls += 1; Ok(()) }).unwrap();
+        run_flush_worker(receiver, &AtomicBool::new(false), || {
+            calls += 1;
+            Ok(())
+        })
+        .unwrap();
         assert_eq!(calls, 0);
 
         let (sender, receiver) = mpsc::sync_channel(1);
         sender.try_send(FlushMessage::Wake).unwrap();
         let signal = FlushSignal::default();
         let urgent = Arc::clone(&signal.urgent);
-        let worker = FlushWorker { sender: Some(sender), worker: None, signal, token: Arc::new(()) };
+        let worker = FlushWorker {
+            sender: Some(sender),
+            worker: None,
+            signal,
+            token: Arc::new(()),
+        };
         assert_eq!(worker.try_request(), FlushRequest::Coalesced);
         drop(worker);
-        run_flush_worker(receiver, &urgent, || { calls += 1; Ok(()) }).unwrap();
+        run_flush_worker(receiver, &urgent, || {
+            calls += 1;
+            Ok(())
+        })
+        .unwrap();
         assert_eq!(calls, 1);
     }
 
@@ -767,7 +893,11 @@ mod tests {
         drop(sender);
         let flag = AtomicBool::new(true);
         let mut calls = 0;
-        run_flush_worker(receiver, &flag, || { calls += 1; Ok(()) }).unwrap();
+        run_flush_worker(receiver, &flag, || {
+            calls += 1;
+            Ok(())
+        })
+        .unwrap();
         assert_eq!(calls, 1);
         assert!(!flag.load(Ordering::Acquire));
     }
@@ -778,10 +908,12 @@ mod tests {
         let flag = Arc::new(AtomicBool::new(false));
         let worker_flag = Arc::clone(&flag);
         let (flushed, observed) = mpsc::channel();
-        let worker = thread::spawn(move || run_flush_worker(receiver, &worker_flag, || {
-            flushed.send(()).unwrap();
-            Ok(())
-        }));
+        let worker = thread::spawn(move || {
+            run_flush_worker(receiver, &worker_flag, || {
+                flushed.send(()).unwrap();
+                Ok(())
+            })
+        });
         flag.store(true, Ordering::Release);
         observed.recv_timeout(Duration::from_secs(1)).unwrap();
         drop(sender);
@@ -874,12 +1006,25 @@ mod tests {
             assert!(CHAINED.load(Ordering::Acquire));
             REQUESTS.store(0, Ordering::Release);
             let app = Application::with_providers(
-                "unwind-test", SdkTracerProvider::builder().build(), SdkMeterProvider::default(),
+                "unwind-test",
+                SdkTracerProvider::builder().build(),
+                SdkMeterProvider::default(),
                 SdkLoggerProvider::builder().build(),
-            ).unwrap();
-            let operation = app.operation(&opentelemetry::Context::new(), "work",
-                opentelemetry::trace::SpanKind::Internal).unwrap();
-            assert!(std::thread::spawn(move || { let _operation = operation; panic!("operation fixture") }).join().is_err());
+            )
+            .unwrap();
+            let operation = app
+                .operation(
+                    &opentelemetry::Context::new(),
+                    "work",
+                    opentelemetry::trace::SpanKind::Internal,
+                )
+                .unwrap();
+            assert!(std::thread::spawn(move || {
+                let _operation = operation;
+                panic!("operation fixture")
+            })
+            .join()
+            .is_err());
             assert_eq!(REQUESTS.load(Ordering::Acquire), 2);
             return;
         }
@@ -1036,7 +1181,12 @@ mod tests {
     fn old_worker_cannot_detach_a_replacement_signal() {
         let signal = FlushSignal::default();
         let (old_sender, _old_receiver) = mpsc::sync_channel(1);
-        let old = FlushWorker { sender: Some(old_sender), worker: None, signal: signal.clone(), token: Arc::new(()) };
+        let old = FlushWorker {
+            sender: Some(old_sender),
+            worker: None,
+            signal: signal.clone(),
+            token: Arc::new(()),
+        };
         let (sender, receiver) = mpsc::sync_channel(1);
         *signal.wake.write().unwrap() = Some((Arc::new(()), sender));
         drop(old);
@@ -1046,7 +1196,10 @@ mod tests {
 
     #[test]
     fn concurrent_flush_signals_share_one_pending_request() {
-        let signal = FlushSignal { urgent: Arc::new(AtomicBool::new(false)), ..FlushSignal::default() };
+        let signal = FlushSignal {
+            urgent: Arc::new(AtomicBool::new(false)),
+            ..FlushSignal::default()
+        };
         let first = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         std::thread::scope(|scope| {
             for _ in 0..8 {
@@ -1066,11 +1219,16 @@ mod tests {
     #[test]
     fn flush_signal_can_be_reattached_to_a_replacement_worker() {
         let (sent, observed) = mpsc::channel();
-        let logger = SdkLoggerProvider::builder().with_log_processor(ObserveFlush(sent)).build();
+        let logger = SdkLoggerProvider::builder()
+            .with_log_processor(ObserveFlush(sent))
+            .build();
         let app = Application::with_providers(
-            "signal-restart", SdkTracerProvider::builder().build(),
-            SdkMeterProvider::default(), logger,
-        ).unwrap();
+            "signal-restart",
+            SdkTracerProvider::builder().build(),
+            SdkMeterProvider::default(),
+            logger,
+        )
+        .unwrap();
         let signal = FlushSignal::default();
         for _ in 0..2 {
             let worker = FlushWorker::with_signal(&app, &signal).unwrap();
@@ -1084,9 +1242,12 @@ mod tests {
     #[test]
     fn flush_signal_rejects_simultaneous_workers() {
         let app = Application::with_providers(
-            "signal-exclusive", SdkTracerProvider::builder().build(),
-            SdkMeterProvider::default(), SdkLoggerProvider::builder().build(),
-        ).unwrap();
+            "signal-exclusive",
+            SdkTracerProvider::builder().build(),
+            SdkMeterProvider::default(),
+            SdkLoggerProvider::builder().build(),
+        )
+        .unwrap();
         let signal = FlushSignal::default();
         let worker = FlushWorker::with_signal(&app, &signal).unwrap();
         let error = match FlushWorker::with_signal(&app, &signal) {
@@ -1095,7 +1256,10 @@ mod tests {
         };
         assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists);
         worker.finish().unwrap();
-        FlushWorker::with_signal(&app, &signal).unwrap().finish().unwrap();
+        FlushWorker::with_signal(&app, &signal)
+            .unwrap()
+            .finish()
+            .unwrap();
     }
 
     #[test]
@@ -1118,10 +1282,17 @@ mod tests {
         let (started, started_rx) = mpsc::channel();
         let (resume, resume_rx) = mpsc::channel();
         let app = Application::with_providers(
-            "signal-drain", SdkTracerProvider::builder()
-                .with_span_processor(PausedFlush { started, resume: Mutex::new(resume_rx) }).build(),
-            SdkMeterProvider::default(), SdkLoggerProvider::builder().build(),
-        ).unwrap();
+            "signal-drain",
+            SdkTracerProvider::builder()
+                .with_span_processor(PausedFlush {
+                    started,
+                    resume: Mutex::new(resume_rx),
+                })
+                .build(),
+            SdkMeterProvider::default(),
+            SdkLoggerProvider::builder().build(),
+        )
+        .unwrap();
         let signal = FlushSignal::default();
         let worker = FlushWorker::with_signal(&app, &signal).unwrap();
         worker.request();
@@ -1135,7 +1306,10 @@ mod tests {
         resume.send(()).unwrap();
         drain.wait(Duration::from_secs(1)).unwrap();
         // The replacement need not flush to prove the attachment was released.
-        FlushWorker::with_signal(&app, &signal).unwrap().finish().unwrap();
+        FlushWorker::with_signal(&app, &signal)
+            .unwrap()
+            .finish()
+            .unwrap();
     }
 
     #[test]
@@ -1398,11 +1572,13 @@ mod tests {
 
     impl opentelemetry_sdk::logs::LogExporter for StalledLogExporter {
         async fn export(&self, batch: opentelemetry_sdk::logs::LogBatch<'_>) -> OTelSdkResult {
-            self.exported.fetch_add(batch.iter().count(), Ordering::Relaxed);
+            self.exported
+                .fetch_add(batch.iter().count(), Ordering::Relaxed);
             let resume = self.resume.lock().unwrap().take();
             if let Some(resume) = resume {
                 self.started.send(()).unwrap();
-                resume.recv_timeout(Duration::from_secs(5))
+                resume
+                    .recv_timeout(Duration::from_secs(5))
                     .map_err(|_| OTelSdkError::Timeout(Duration::from_secs(5)))?;
             }
             Ok(())
@@ -1417,46 +1593,70 @@ mod tests {
         let (resume, resume_rx) = mpsc::channel();
         let exported = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let processor = BatchLogProcessor::builder(StalledLogExporter {
-            started, resume: Mutex::new(Some(resume_rx)), exported: Arc::clone(&exported),
-        }).with_batch_config(BatchConfigBuilder::default()
-            .with_max_queue_size(2)
-            .with_max_export_batch_size(1)
-            .with_scheduled_delay(Duration::from_secs(60))
-            .build()).build();
+            started,
+            resume: Mutex::new(Some(resume_rx)),
+            exported: Arc::clone(&exported),
+        })
+        .with_batch_config(
+            BatchConfigBuilder::default()
+                .with_max_queue_size(2)
+                .with_max_export_batch_size(1)
+                .with_scheduled_delay(Duration::from_secs(60))
+                .build(),
+        )
+        .build();
         let app = Application::with_providers(
-            "log-saturation-test", SdkTracerProvider::builder().build(),
+            "log-saturation-test",
+            SdkTracerProvider::builder().build(),
             SdkMeterProvider::default(),
-            SdkLoggerProvider::builder().with_log_processor(processor).build(),
-        ).unwrap();
+            SdkLoggerProvider::builder()
+                .with_log_processor(processor)
+                .build(),
+        )
+        .unwrap();
         let logger = app.logger_provider().logger("test");
         logger.emit(logger.create_log_record());
         started_rx.recv_timeout(Duration::from_secs(1)).unwrap();
         let (produced, produced_rx) = mpsc::channel();
-        let producers: Vec<_> = (0..4).map(|_| {
-            let logger = logger.clone();
-            let produced = produced.clone();
-            thread::spawn(move || {
-                for _ in 0..64 { logger.emit(logger.create_log_record()); }
-                produced.send(()).unwrap();
+        let producers: Vec<_> = (0..4)
+            .map(|_| {
+                let logger = logger.clone();
+                let produced = produced.clone();
+                thread::spawn(move || {
+                    for _ in 0..64 {
+                        logger.emit(logger.create_log_record());
+                    }
+                    produced.send(()).unwrap();
+                })
             })
-        }).collect();
+            .collect();
         let deadline = std::time::Instant::now() + Duration::from_secs(1);
-        let completed = (0..4).all(|_| produced_rx.recv_timeout(
-            deadline.saturating_duration_since(std::time::Instant::now())
-        ).is_ok());
+        let completed = (0..4).all(|_| {
+            produced_rx
+                .recv_timeout(deadline.saturating_duration_since(std::time::Instant::now()))
+                .is_ok()
+        });
         resume.send(()).unwrap();
-        for producer in producers { producer.join().unwrap(); }
-        app.begin_shutdown().unwrap().wait(Duration::from_secs(2)).unwrap();
+        for producer in producers {
+            producer.join().unwrap();
+        }
+        app.begin_shutdown()
+            .unwrap()
+            .wait(Duration::from_secs(2))
+            .unwrap();
         assert!(completed, "log producers waited for the stalled exporter");
         let count = exported.load(Ordering::Relaxed);
-        assert!(count > 0 && count < 257, "unexpected exported log count: {count}");
+        assert!(
+            count > 0 && count < 257,
+            "unexpected exported log count: {count}"
+        );
     }
 
     #[test]
     fn a_saturated_export_queue_does_not_block_producers() {
         use opentelemetry::{
-            Context,
             trace::{Span, Tracer, TracerProvider},
+            Context,
         };
         use opentelemetry_sdk::trace::{BatchConfigBuilder, BatchSpanProcessor};
         let (started, started_rx) = mpsc::channel();

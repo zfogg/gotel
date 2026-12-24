@@ -5,22 +5,21 @@
 use std::{
     io,
     sync::{
-        Arc, Mutex, OnceLock,
         atomic::{AtomicBool, Ordering},
-        mpsc,
+        mpsc, Arc, Mutex, OnceLock,
     },
     time::{Duration, SystemTime},
 };
 
 use opentelemetry::{
-    Context, KeyValue,
     logs::{LoggerProvider, Severity},
     metrics::{Meter, MeterProvider},
     trace::{Link, SpanKind, Status, TraceContextExt, Tracer, TracerProvider},
+    Context, KeyValue,
 };
 
 use crate::{
-    Application, ApplicationConfig, DeliveryConfig, InitError, otlp_env::EndpointDefaults,
+    otlp_env::EndpointDefaults, Application, ApplicationConfig, DeliveryConfig, InitError,
 };
 
 mod instrumentation;
@@ -356,11 +355,9 @@ mod tests {
                 urgent: Arc::clone(&urgent),
             });
             install_process_panic_hook();
-            assert!(
-                std::thread::spawn(|| panic!("worker fixture"))
-                    .join()
-                    .is_err()
-            );
+            assert!(std::thread::spawn(|| panic!("worker fixture"))
+                .join()
+                .is_err());
             assert!(CHAINED.load(Ordering::Acquire));
             assert!(PANIC_FLUSH_PENDING.swap(false, Ordering::AcqRel));
             assert!(urgent.load(Ordering::Acquire));
@@ -586,7 +583,8 @@ mod tests {
     #[test]
     fn asynchronous_shutdown_reports_coordinator_panic() {
         let pending = start_drain(|| None, || panic!("shutdown fixture")).unwrap();
-        assert_eq!(pending.wait(Duration::from_secs(1)), Some(false));
+        // The panic hook may load debug symbols before the sender is dropped.
+        assert_eq!(pending.wait(Duration::from_secs(10)), Some(false));
     }
 
     #[test]

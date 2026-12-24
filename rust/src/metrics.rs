@@ -23,7 +23,8 @@ impl WindowGauge {
             .f64_observable_gauge(name)
             .with_unit(unit)
             .with_callback(move |gauge| {
-                let point = observation.lock()
+                let point = observation
+                    .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner())
                     .take();
                 if let Some(point) = point {
@@ -36,7 +37,10 @@ impl WindowGauge {
 
     /// Replace the pending observation with the latest value.
     pub fn record(&self, value: f64, labels: &[KeyValue]) {
-        let mut pending = self.pending.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut pending = self
+            .pending
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         *pending = Some(WindowPoint {
             value,
             labels: labels.to_vec(),
@@ -52,7 +56,10 @@ impl WindowGauge {
             Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
             Err(TryLockError::WouldBlock) => return false,
         };
-        *pending = Some(WindowPoint { value, labels: labels.to_vec() });
+        *pending = Some(WindowPoint {
+            value,
+            labels: labels.to_vec(),
+        });
         true
     }
 
@@ -70,7 +77,10 @@ impl WindowGauge {
 
     /// Discard pending values or buffered samples.
     pub fn clear(&self) {
-        *self.pending.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+        *self
+            .pending
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
     }
 }
 
@@ -189,7 +199,8 @@ mod tests {
         let _ = std::thread::spawn(move || {
             let _held = pending.lock().unwrap();
             panic!("poison gauge slot");
-        }).join();
+        })
+        .join();
         assert!(gauge.try_record(3.0, &[]));
         provider.force_flush().unwrap();
         assert_eq!(snapshots(), 2);

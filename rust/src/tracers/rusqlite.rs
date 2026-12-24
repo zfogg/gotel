@@ -47,7 +47,9 @@ impl<C: Borrow<rusqlite::Connection>> Connection<C> {
     ) -> Result<Self, NamingError> {
         Ok(Self {
             inner,
-            tracer: Tracer(Arc::new(app.application_database(sequel::Dialect::Sqlite, namespace)?)),
+            tracer: Tracer(Arc::new(
+                app.application_database(sequel::Dialect::Sqlite, namespace)?,
+            )),
             policy: SqlPolicy::default(),
         })
     }

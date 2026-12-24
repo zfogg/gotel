@@ -39,9 +39,13 @@ struct CriticalSampler {
 // common ASCII operation names. Empty fragments never select a span.
 #[cfg(feature = "otlp-core")]
 fn matches_critical_name(name: &str, fragment: &str) -> bool {
-    if fragment.is_empty() { return false; }
+    if fragment.is_empty() {
+        return false;
+    }
     if name.is_ascii() && fragment.is_ascii() {
-        return name.as_bytes().windows(fragment.len())
+        return name
+            .as_bytes()
+            .windows(fragment.len())
             .any(|window| window.eq_ignore_ascii_case(fragment.as_bytes()));
     }
     name.to_lowercase().contains(&fragment.to_lowercase())
@@ -62,7 +66,12 @@ impl opentelemetry_sdk::trace::ShouldSample for CriticalSampler {
             attribute.key.as_str() == "gotel.observation.retained"
                 && matches!(&attribute.value, opentelemetry::Value::Bool(true))
         });
-        if retained || self.names.iter().any(|part| matches_critical_name(name, part)) {
+        if retained
+            || self
+                .names
+                .iter()
+                .any(|part| matches_critical_name(name, part))
+        {
             opentelemetry_sdk::trace::ShouldSample::should_sample(
                 &Sampler::AlwaysOn,
                 parent,
@@ -130,7 +139,10 @@ mod sampling_tests {
             SamplingDecision::RecordAndSample
         );
         assert_eq!(sample("stonkpile.other"), SamplingDecision::Drop);
-        assert_eq!(sample("Stonkpile.TRADINGKERNEL.Native"), SamplingDecision::RecordAndSample);
+        assert_eq!(
+            sample("Stonkpile.TRADINGKERNEL.Native"),
+            SamplingDecision::RecordAndSample
+        );
         assert!(!matches_critical_name("any operation", ""));
         assert!(matches_critical_name("EXÉCUTION.operation", "exécution"));
         assert!(!matches_critical_name("operation", "longer operation"));
@@ -240,8 +252,11 @@ impl Application {
         name: &'static str,
         kind: SpanKind,
     ) -> Result<Option<Operation>, NamingError> {
-        let Some(permit) = tracker.try_acquire() else { return Ok(None) };
-        self.operation(parent, name, kind).map(|operation| Some(operation.with_permit(permit)))
+        let Some(permit) = tracker.try_acquire() else {
+            return Ok(None);
+        };
+        self.operation(parent, name, kind)
+            .map(|operation| Some(operation.with_permit(permit)))
     }
     #[cfg(feature = "sql")]
     /// Create a SQL tracer using these providers and a validated database namespace.
@@ -279,23 +294,41 @@ impl Application {
     /// This method waits for all flushes. No global state is changed.
     pub fn force_flush(&self) -> opentelemetry_sdk::error::OTelSdkResult {
         std::thread::scope(|scope| {
-            let traces = std::thread::Builder::new().name("gotel-traces-flush".into()).spawn_scoped(scope, || {
-                crate::delivery::guarded_delivery("traces flush", || self.tracer.force_flush())
-            });
-            let metrics = std::thread::Builder::new().name("gotel-metrics-flush".into()).spawn_scoped(scope, || {
-                crate::delivery::guarded_delivery("metrics flush", || self.meter.force_flush())
-            });
-            let logs = std::thread::Builder::new().name("gotel-logs-flush".into()).spawn_scoped(scope, || {
-                crate::delivery::guarded_delivery("logs flush", || self.logger.force_flush())
-            });
+            let traces = std::thread::Builder::new()
+                .name("gotel-traces-flush".into())
+                .spawn_scoped(scope, || {
+                    crate::delivery::guarded_delivery("traces flush", || self.tracer.force_flush())
+                });
+            let metrics = std::thread::Builder::new()
+                .name("gotel-metrics-flush".into())
+                .spawn_scoped(scope, || {
+                    crate::delivery::guarded_delivery("metrics flush", || self.meter.force_flush())
+                });
+            let logs = std::thread::Builder::new()
+                .name("gotel-logs-flush".into())
+                .spawn_scoped(scope, || {
+                    crate::delivery::guarded_delivery("logs flush", || self.logger.force_flush())
+                });
             // Execute failed spawns before joining any worker: a stalled
             // exporter must not prevent another signal's fallback starting.
-            let trace_fallback = traces.is_err().then(|| crate::delivery::guarded_delivery("traces flush", || self.tracer.force_flush()));
-            let metric_fallback = metrics.is_err().then(|| crate::delivery::guarded_delivery("metrics flush", || self.meter.force_flush()));
-            let log_fallback = logs.is_err().then(|| crate::delivery::guarded_delivery("logs flush", || self.logger.force_flush()));
-            let traces = crate::delivery::join_or_deliver(traces, "traces flush", || trace_fallback.expect("failed spawn has a fallback"));
-            let metrics = crate::delivery::join_or_deliver(metrics, "metrics flush", || metric_fallback.expect("failed spawn has a fallback"));
-            let logs = crate::delivery::join_or_deliver(logs, "logs flush", || log_fallback.expect("failed spawn has a fallback"));
+            let trace_fallback = traces.is_err().then(|| {
+                crate::delivery::guarded_delivery("traces flush", || self.tracer.force_flush())
+            });
+            let metric_fallback = metrics.is_err().then(|| {
+                crate::delivery::guarded_delivery("metrics flush", || self.meter.force_flush())
+            });
+            let log_fallback = logs.is_err().then(|| {
+                crate::delivery::guarded_delivery("logs flush", || self.logger.force_flush())
+            });
+            let traces = crate::delivery::join_or_deliver(traces, "traces flush", || {
+                trace_fallback.expect("failed spawn has a fallback")
+            });
+            let metrics = crate::delivery::join_or_deliver(metrics, "metrics flush", || {
+                metric_fallback.expect("failed spawn has a fallback")
+            });
+            let logs = crate::delivery::join_or_deliver(logs, "logs flush", || {
+                log_fallback.expect("failed spawn has a fallback")
+            });
             traces.and(metrics).and(logs)
         })
     }
@@ -323,21 +356,39 @@ impl Application {
     /// Stop application work before calling.
     pub fn shutdown(&self) -> opentelemetry_sdk::error::OTelSdkResult {
         std::thread::scope(|scope| {
-            let traces = std::thread::Builder::new().name("gotel-traces-shutdown".into()).spawn_scoped(scope, || {
+            let traces = std::thread::Builder::new()
+                .name("gotel-traces-shutdown".into())
+                .spawn_scoped(scope, || {
+                    crate::delivery::guarded_delivery("traces shutdown", || self.tracer.shutdown())
+                });
+            let metrics = std::thread::Builder::new()
+                .name("gotel-metrics-shutdown".into())
+                .spawn_scoped(scope, || {
+                    crate::delivery::guarded_delivery("metrics shutdown", || self.meter.shutdown())
+                });
+            let logs = std::thread::Builder::new()
+                .name("gotel-logs-shutdown".into())
+                .spawn_scoped(scope, || {
+                    crate::delivery::guarded_delivery("logs shutdown", || self.logger.shutdown())
+                });
+            let trace_fallback = traces.is_err().then(|| {
                 crate::delivery::guarded_delivery("traces shutdown", || self.tracer.shutdown())
             });
-            let metrics = std::thread::Builder::new().name("gotel-metrics-shutdown".into()).spawn_scoped(scope, || {
+            let metric_fallback = metrics.is_err().then(|| {
                 crate::delivery::guarded_delivery("metrics shutdown", || self.meter.shutdown())
             });
-            let logs = std::thread::Builder::new().name("gotel-logs-shutdown".into()).spawn_scoped(scope, || {
+            let log_fallback = logs.is_err().then(|| {
                 crate::delivery::guarded_delivery("logs shutdown", || self.logger.shutdown())
             });
-            let trace_fallback = traces.is_err().then(|| crate::delivery::guarded_delivery("traces shutdown", || self.tracer.shutdown()));
-            let metric_fallback = metrics.is_err().then(|| crate::delivery::guarded_delivery("metrics shutdown", || self.meter.shutdown()));
-            let log_fallback = logs.is_err().then(|| crate::delivery::guarded_delivery("logs shutdown", || self.logger.shutdown()));
-            let traces = crate::delivery::join_or_deliver(traces, "traces shutdown", || trace_fallback.expect("failed spawn has a fallback"));
-            let metrics = crate::delivery::join_or_deliver(metrics, "metrics shutdown", || metric_fallback.expect("failed spawn has a fallback"));
-            let logs = crate::delivery::join_or_deliver(logs, "logs shutdown", || log_fallback.expect("failed spawn has a fallback"));
+            let traces = crate::delivery::join_or_deliver(traces, "traces shutdown", || {
+                trace_fallback.expect("failed spawn has a fallback")
+            });
+            let metrics = crate::delivery::join_or_deliver(metrics, "metrics shutdown", || {
+                metric_fallback.expect("failed spawn has a fallback")
+            });
+            let logs = crate::delivery::join_or_deliver(logs, "logs shutdown", || {
+                log_fallback.expect("failed spawn has a fallback")
+            });
             traces.and(metrics).and(logs)
         })
     }
@@ -618,7 +669,8 @@ pub(crate) fn http_exporters(
                         .with_http()
                         .with_protocol(protocol)
                         .with_http_client(PayloadClient {
-                            inner: signal.http_client(bypass_proxy, delivery.request_timeout_for(signal))?,
+                            inner: signal
+                                .http_client(bypass_proxy, delivery.request_timeout_for(signal))?,
                             signal: PayloadSignal::$signal,
                             max_bytes: delivery.max_request_bytes,
                             counters: Arc::clone(&payload),

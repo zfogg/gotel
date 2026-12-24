@@ -422,15 +422,17 @@ async fn http_client_server_propagation_route_privacy_and_native_body() {
 #[tokio::test]
 async fn sqlx09_executor_queries_typed_results_transactions_streams_and_cancellation() {
     use futures::StreamExt;
-    use sqlx09 as sqlx;
     use sqlx::{Executor as _, Row};
+    use sqlx09 as sqlx;
     let (app, exporter) = fixture();
     let pool = sqlx::sqlite::SqlitePoolOptions::new()
         .max_connections(1)
         .connect("sqlite::memory:")
         .await
         .unwrap();
-    let tracer = super::sqlx09_executor::Tracer::<sqlx::Sqlite>::new(&app, "storage.sqlite", "test").unwrap();
+    let tracer =
+        super::sqlx09_executor::Tracer::<sqlx::Sqlite>::new(&app, "storage.sqlite", "test")
+            .unwrap();
     let parent = app
         .operation(&Context::new(), "Parent", SpanKind::Internal)
         .unwrap();

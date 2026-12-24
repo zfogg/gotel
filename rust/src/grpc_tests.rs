@@ -318,7 +318,10 @@ fn exports_only_the_signals_selected_by_the_host() {
 fn all_grpc_transports_reject_an_unenforceable_byte_limit() {
     let result = Application::otlp_mixed(
         ApplicationConfig::new("grpc-byte-limit"),
-        DeliveryConfig { max_request_bytes: Some(4096), ..DeliveryConfig::default() },
+        DeliveryConfig {
+            max_request_bytes: Some(4096),
+            ..DeliveryConfig::default()
+        },
         [Some(opentelemetry_otlp::Protocol::Grpc), None, None],
         crate::otlp_env::EndpointDefaults::default(),
     );
@@ -328,10 +331,17 @@ fn all_grpc_transports_reject_an_unenforceable_byte_limit() {
 #[test]
 fn explicit_http_json_rejects_protobuf_byte_splitting() {
     let mut config = ApplicationConfig::new("json-byte-limit");
-    config.signals = OtlpSignals { traces: true, metrics: false, logs: false };
+    config.signals = OtlpSignals {
+        traces: true,
+        metrics: false,
+        logs: false,
+    };
     let result = Application::otlp_with_transports(
         config,
-        DeliveryConfig { max_request_bytes: Some(4096), ..DeliveryConfig::default() },
+        DeliveryConfig {
+            max_request_bytes: Some(4096),
+            ..DeliveryConfig::default()
+        },
         OtlpTransports::uniform(OtlpTransport::HttpJson),
     );
     assert!(result.is_err());
@@ -347,16 +357,32 @@ fn explicit_http_json_exports_a_trace_to_localhost() {
         let mut config = ApplicationConfig::new("explicit-json");
         config.endpoint = Some(endpoint.to_string_lossy().into_owned());
         config.bypass_proxy = true;
-        config.signals = OtlpSignals { traces: true, metrics: false, logs: false };
+        config.signals = OtlpSignals {
+            traces: true,
+            metrics: false,
+            logs: false,
+        };
         config.sampler = Some(Sampler::AlwaysOn);
         let app = Application::otlp_with_transports(
             config,
-            DeliveryConfig { request_timeout: Some(Duration::from_secs(2)), ..DeliveryConfig::default() },
+            DeliveryConfig {
+                request_timeout: Some(Duration::from_secs(2)),
+                ..DeliveryConfig::default()
+            },
             OtlpTransports::uniform(OtlpTransport::HttpJson),
-        ).unwrap();
-        app.operation(&opentelemetry::Context::new(), "json-export", SpanKind::Internal)
-            .unwrap().finish(Outcome::Success, None);
-        app.begin_shutdown().unwrap().wait(Duration::from_secs(4)).unwrap();
+        )
+        .unwrap();
+        app.operation(
+            &opentelemetry::Context::new(),
+            "json-export",
+            SpanKind::Internal,
+        )
+        .unwrap()
+        .finish(Outcome::Success, None);
+        app.begin_shutdown()
+            .unwrap()
+            .wait(Duration::from_secs(4))
+            .unwrap();
         return;
     }
 
@@ -367,14 +393,27 @@ fn explicit_http_json_exports_a_trace_to_localhost() {
             child.env_remove(name);
         }
     }
-    let output = child.args(["--exact", "grpc_tests::explicit_http_json_exports_a_trace_to_localhost"])
-        .env(CHILD, &collector.endpoint).output().unwrap();
+    let output = child
+        .args([
+            "--exact",
+            "grpc_tests::explicit_http_json_exports_a_trace_to_localhost",
+        ])
+        .env(CHILD, &collector.endpoint)
+        .output()
+        .unwrap();
     let requests = collector.stop();
-    assert!(output.status.success(), "JSON export child failed: {}", String::from_utf8_lossy(&output.stderr));
+    assert!(
+        output.status.success(),
+        "JSON export child failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
     assert_eq!(requests.len(), 1);
     assert_eq!(requests[0].0, "/v1/traces");
     let body: serde_json::Value = serde_json::from_slice(&requests[0].1).unwrap();
-    assert!(body.get("resourceSpans").and_then(|v| v.as_array()).is_some_and(|v| !v.is_empty()));
+    assert!(body
+        .get("resourceSpans")
+        .and_then(|v| v.as_array())
+        .is_some_and(|v| !v.is_empty()));
 }
 
 #[test]

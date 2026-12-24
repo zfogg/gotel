@@ -1,18 +1,18 @@
 use crate::{
-    Application, ApplicationConfig, DeliveryConfig, InitError, Namer,
-    application::{OtlpExporters, http_exporters, telemetry_resource},
+    application::{http_exporters, telemetry_resource, OtlpExporters},
     otlp_env::{EndpointDefaults, Signal},
+    Application, ApplicationConfig, DeliveryConfig, InitError, Namer,
 };
 use opentelemetry_otlp::{Protocol, WithExportConfig, WithTonicConfig};
 use opentelemetry_sdk::{
-    Resource,
     error::OTelSdkResult,
     logs::{LogBatch, LogExporter},
-    metrics::{Temporality, data::ResourceMetrics, exporter::PushMetricExporter},
+    metrics::{data::ResourceMetrics, exporter::PushMetricExporter, Temporality},
     trace::{SpanData, SpanExporter},
+    Resource,
 };
 use std::{
-    future::{Future, poll_fn},
+    future::{poll_fn, Future},
     sync::Arc,
     time::Duration,
 };

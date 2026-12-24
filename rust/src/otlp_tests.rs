@@ -584,7 +584,7 @@ async fn verify_mixed_endpoints(selection: EndpointSelection) {
 }
 #[cfg(all(feature = "process-core", feature = "otlp-grpc-core"))]
 #[tokio::test]
-#[allow(deprecated)] // Match the production Ring provider.
+#[allow(deprecated)]
 async fn otlp_tls_exports_http_and_grpc_with_custom_ca() {
     use opentelemetry_proto::tonic::collector::metrics::v1::{
         metrics_service_server::{MetricsService, MetricsServiceServer},
@@ -610,6 +610,13 @@ async fn otlp_tls_exports_http_and_grpc_with_custom_ca() {
     let dir = tempfile::tempdir().unwrap();
     let ca = dir.path().join("ca.pem");
     std::fs::write(&ca, &pem).unwrap();
+    // Tonic's test server uses rustls's process default. With both crypto
+    // features enabled rustls cannot infer which provider to use.
+    #[cfg(feature = "tls-aws-lc")]
+    let provider = rustls::crypto::aws_lc_rs::default_provider();
+    #[cfg(not(feature = "tls-aws-lc"))]
+    let provider = rustls::crypto::ring::default_provider();
+    let _ = provider.clone().install_default();
     let grpc = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let grpc_address = grpc.local_addr().unwrap();
     let incoming = futures::stream::unfold(grpc, |listener| async {
@@ -630,10 +637,6 @@ async fn otlp_tls_exports_http_and_grpc_with_custom_ca() {
     let http_address = listener.local_addr().unwrap();
     let cert_der = cert.der().clone();
     let key_der = rustls::pki_types::PrivatePkcs8KeyDer::from(signing_key.serialize_der());
-    #[cfg(feature = "tls-aws-lc")]
-    let provider = rustls::crypto::aws_lc_rs::default_provider();
-    #[cfg(not(feature = "tls-aws-lc"))]
-    let provider = rustls::crypto::ring::default_provider();
     let server = rustls::ServerConfig::builder_with_provider(std::sync::Arc::new(provider))
         .with_safe_default_protocol_versions()
         .unwrap()

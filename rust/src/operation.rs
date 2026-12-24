@@ -1,16 +1,15 @@
 use crate::Outcome;
 use crossbeam_queue::ArrayQueue;
 use opentelemetry::{
-    Array, Context, KeyValue, Value,
     metrics::{Counter, Histogram, Meter},
     trace::TraceContextExt,
+    Array, Context, KeyValue, Value,
 };
 use std::{
     io,
     sync::{
-        Arc, OnceLock,
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
-        mpsc,
+        mpsc, Arc, OnceLock,
     },
     thread::{self, Thread},
     time::{Duration, Instant},
@@ -195,7 +194,9 @@ impl MetricQueue {
         };
         if !metric_labels_fit(&labels, self.limits) {
             self.dropped.fetch_add(1, Ordering::Relaxed);
-            if flush_after { self.request_urgent_drain(); }
+            if flush_after {
+                self.request_urgent_drain();
+            }
             return;
         }
         let observation = MetricObservation {
@@ -205,7 +206,9 @@ impl MetricQueue {
         };
         if self.records.push(observation).is_err() {
             self.dropped.fetch_add(1, Ordering::Relaxed);
-            if flush_after { self.request_urgent_drain(); }
+            if flush_after {
+                self.request_urgent_drain();
+            }
             return;
         }
         self.accepted.fetch_add(1, Ordering::Relaxed);
@@ -270,7 +273,9 @@ impl UrgentDrain {
     }
 
     fn after_batch(&mut self, empty: bool) -> bool {
-        if !self.active { return false; }
+        if !self.active {
+            return false;
+        }
         let notify = !self.notified || empty;
         self.notified = true;
         if empty {
@@ -436,7 +441,13 @@ impl OperationMetrics {
         duration: &'static str,
         limits: OperationMetricBufferConfig,
     ) -> io::Result<(Self, OperationMetricWorker)> {
-        Self::buffered_with_notifier(meter, count, duration, limits, crate::delivery::notify_after_unwind)
+        Self::buffered_with_notifier(
+            meter,
+            count,
+            duration,
+            limits,
+            crate::delivery::notify_after_unwind,
+        )
     }
 
     fn buffered_with_notifier(
@@ -615,7 +626,7 @@ pub struct Operation {
 // being finalized. Preserve the first panic for explicit callers; during an
 // existing unwind, keep the application's original panic instead.
 fn complete_steps(apply: impl FnOnce(), observe: impl FnOnce(), end: impl FnOnce()) {
-    use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
+    use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
     let mut failure = catch_unwind(AssertUnwindSafe(apply)).err();
     if let Err(error) = catch_unwind(AssertUnwindSafe(observe)) {
         if failure.is_none() {
@@ -730,7 +741,7 @@ impl Drop for Operation {
 mod tests {
     #[test]
     fn buffer_stats_report_deltas_without_duplicate_counts() {
-        use super::{OperationMetricBufferStats, report_buffer_stats};
+        use super::{report_buffer_stats, OperationMetricBufferStats};
         let mut reported = OperationMetricBufferStats::default();
         let mut sent = Vec::new();
         assert!(report_buffer_stats(
@@ -797,8 +808,8 @@ mod tests {
     #[test]
     fn buffered_metrics_drain_concurrent_producers_before_provider_flush() {
         use opentelemetry_sdk::metrics::{
-            InMemoryMetricExporter, PeriodicReader,
             data::{AggregatedMetrics, MetricData},
+            InMemoryMetricExporter, PeriodicReader,
         };
         let exporter = InMemoryMetricExporter::default();
         let provider = SdkMeterProvider::builder()
@@ -856,8 +867,8 @@ mod tests {
     #[test]
     fn metric_shutdown_drains_producer_admitted_before_close() {
         use opentelemetry_sdk::metrics::{
-            InMemoryMetricExporter, PeriodicReader,
             data::{AggregatedMetrics, MetricData},
+            InMemoryMetricExporter, PeriodicReader,
         };
         let exporter = InMemoryMetricExporter::default();
         let provider = SdkMeterProvider::builder()
@@ -878,16 +889,14 @@ mod tests {
         let permit = queue.tracker.try_acquire().unwrap();
         let drain = worker.begin_finish().unwrap();
         assert!(queue.tracker.try_acquire().is_none());
-        assert!(
-            queue
-                .records
-                .push(MetricObservation {
-                    seconds: 1.0,
-                    labels: Vec::new().into_boxed_slice(),
-                    flush_after: false,
-                })
-                .is_ok()
-        );
+        assert!(queue
+            .records
+            .push(MetricObservation {
+                seconds: 1.0,
+                labels: Vec::new().into_boxed_slice(),
+                flush_after: false,
+            })
+            .is_ok());
         queue.accepted.fetch_add(1, Ordering::Relaxed);
         queue.wake();
         drop(permit);
@@ -1044,14 +1053,22 @@ mod tests {
         }
         for mode in ["full", "oversized", "closed"] {
             let limits = OperationMetricBufferConfig {
-                queue_records: 1, batch_records: 1, max_attributes: 1,
-                max_attribute_bytes: 8, ..Default::default()
+                queue_records: 1,
+                batch_records: 1,
+                max_attributes: 1,
+                max_attribute_bytes: 8,
+                ..Default::default()
             };
             let queue = Arc::new(MetricQueue {
-                records: ArrayQueue::new(1), tracker: OperationTracker::default(),
-                stopping: AtomicBool::new(false), notified: AtomicBool::new(false),
-                urgent: AtomicBool::new(false), worker: OnceLock::new(),
-                accepted: AtomicU64::new(0), dropped: AtomicU64::new(0), limits,
+                records: ArrayQueue::new(1),
+                tracker: OperationTracker::default(),
+                stopping: AtomicBool::new(false),
+                notified: AtomicBool::new(false),
+                urgent: AtomicBool::new(false),
+                worker: OnceLock::new(),
+                accepted: AtomicU64::new(0),
+                dropped: AtomicU64::new(0),
+                limits,
             });
             if mode == "full" {
                 queue.submit(1.0, Vec::new());
@@ -1064,7 +1081,11 @@ mod tests {
             let _ = std::panic::catch_unwind(AssertUnwindSafe(move || {
                 let _during_unwind = DuringUnwind {
                     queue: producer,
-                    labels: if mode == "oversized" { vec![KeyValue::new("oversized", "value")] } else { Vec::new() },
+                    labels: if mode == "oversized" {
+                        vec![KeyValue::new("oversized", "value")]
+                    } else {
+                        Vec::new()
+                    },
                 };
                 panic!("fixture");
             }));
@@ -1203,22 +1224,32 @@ mod tests {
     #[test]
     fn urgent_notification_follows_delivery_and_drop_statistics() {
         use opentelemetry_sdk::metrics::{
-            InMemoryMetricExporter, PeriodicReader,
             data::{AggregatedMetrics, MetricData},
+            InMemoryMetricExporter, PeriodicReader,
         };
         let exporter = InMemoryMetricExporter::default();
         let provider = SdkMeterProvider::builder()
-            .with_reader(PeriodicReader::builder(exporter.clone()).build()).build();
+            .with_reader(PeriodicReader::builder(exporter.clone()).build())
+            .build();
         let meter = provider.meter("fixture");
         let (notified, notifications) = mpsc::channel();
         let limits = OperationMetricBufferConfig {
-            queue_records: 8, batch_records: 4, max_attributes: 1,
-            interval: Duration::from_secs(5), ..Default::default()
+            queue_records: 8,
+            batch_records: 4,
+            max_attributes: 1,
+            interval: Duration::from_secs(5),
+            ..Default::default()
         };
         let (metrics, worker) = OperationMetrics::buffered_with_notifier(
-            &meter, "fixture.urgent.count", "fixture.urgent.duration", limits,
-            move || { let _ = notified.send(()); },
-        ).unwrap();
+            &meter,
+            "fixture.urgent.count",
+            "fixture.urgent.duration",
+            limits,
+            move || {
+                let _ = notified.send(());
+            },
+        )
+        .unwrap();
         let queue = Arc::clone(metrics.buffered.as_ref().unwrap());
         queue.submit(1.0, Vec::new());
         queue.submit(1.0, Vec::new());
@@ -1231,13 +1262,18 @@ mod tests {
         provider.force_flush().unwrap();
         let batches = exporter.get_finished_metrics().unwrap();
         let total = |name: &str| -> u64 {
-            batches.iter().flat_map(|batch| batch.scope_metrics())
-                .flat_map(|scope| scope.metrics()).filter(|metric| metric.name() == name)
+            batches
+                .iter()
+                .flat_map(|batch| batch.scope_metrics())
+                .flat_map(|scope| scope.metrics())
+                .filter(|metric| metric.name() == name)
                 .filter_map(|metric| match metric.data() {
-                    AggregatedMetrics::U64(MetricData::Sum(sum)) =>
-                        Some(sum.data_points().map(|point| point.value()).sum::<u64>()),
+                    AggregatedMetrics::U64(MetricData::Sum(sum)) => {
+                        Some(sum.data_points().map(|point| point.value()).sum::<u64>())
+                    }
                     _ => None,
-                }).sum()
+                })
+                .sum()
         };
         assert_eq!(total("fixture.urgent.count"), 2);
         assert_eq!(total("gotel.operation.buffer.accepted"), 2);
@@ -1439,15 +1475,14 @@ mod tests {
             SdkLoggerProvider::builder().build(),
         )
         .unwrap();
-        assert!(
-            app.tracked_operation(
+        assert!(app
+            .tracked_operation(
                 &tracker,
                 &Context::new(),
                 "invalid name",
                 SpanKind::Internal
             )
-            .is_err()
-        );
+            .is_err());
         assert_eq!(tracker.0.state.load(Ordering::Acquire) & TRACKER_COUNT, 0);
         let operation = app
             .tracked_operation(&tracker, &Context::new(), "work", SpanKind::Internal)
@@ -1455,11 +1490,10 @@ mod tests {
             .unwrap();
         operation.finish(Outcome::Success, None);
         tracker.close_and_wait();
-        assert!(
-            app.tracked_operation(&tracker, &Context::new(), "work", SpanKind::Internal)
-                .unwrap()
-                .is_none()
-        );
+        assert!(app
+            .tracked_operation(&tracker, &Context::new(), "work", SpanKind::Internal)
+            .unwrap()
+            .is_none());
     }
 
     #[derive(Debug)]

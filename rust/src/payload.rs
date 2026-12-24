@@ -3,8 +3,12 @@ use opentelemetry_http::{Bytes, HttpClient, HttpError, Request, Response};
 use opentelemetry_proto::tonic::{
     collector::{
         logs::v1::{ExportLogsPartialSuccess, ExportLogsServiceRequest, ExportLogsServiceResponse},
-        metrics::v1::{ExportMetricsPartialSuccess, ExportMetricsServiceRequest, ExportMetricsServiceResponse},
-        trace::v1::{ExportTracePartialSuccess, ExportTraceServiceRequest, ExportTraceServiceResponse},
+        metrics::v1::{
+            ExportMetricsPartialSuccess, ExportMetricsServiceRequest, ExportMetricsServiceResponse,
+        },
+        trace::v1::{
+            ExportTracePartialSuccess, ExportTraceServiceRequest, ExportTraceServiceResponse,
+        },
     },
     logs::v1::{ResourceLogs, ScopeLogs},
     metrics::v1::{metric::Data, Metric, ResourceMetrics, ScopeMetrics},
@@ -76,19 +80,25 @@ impl<C: HttpClient> HttpClient for PayloadClient<C> {
         // A compressed body can be smaller than the limit even when its
         // uncompressed protobuf is too large. Reject it before the length
         // fast path so the configured uncompressed limit cannot be bypassed.
-        if request.headers().get_all("content-encoding").iter()
-            .any(|encoding| !encoding.as_bytes().eq_ignore_ascii_case(b"identity")) {
-            self.counters.unsupported_requests.fetch_add(1, Ordering::Relaxed);
+        if request
+            .headers()
+            .get_all("content-encoding")
+            .iter()
+            .any(|encoding| !encoding.as_bytes().eq_ignore_ascii_case(b"identity"))
+        {
+            self.counters
+                .unsupported_requests
+                .fetch_add(1, Ordering::Relaxed);
             return Err("OTLP request byte limit requires uncompressed protobuf".into());
         }
         if request.body().len() <= max_bytes {
             return self.inner.send_bytes(request).await;
         }
         if request
-                .headers()
-                .get_all("content-type")
-                .iter()
-                .any(|header| header != "application/x-protobuf")
+            .headers()
+            .get_all("content-type")
+            .iter()
+            .any(|header| header != "application/x-protobuf")
         {
             self.counters
                 .unsupported_requests
@@ -157,11 +167,15 @@ impl<C: HttpClient> PayloadClient<C> {
                     match T::Reply::decode(received.body().clone()) {
                         Ok(reply) if reply.valid() => combined.accumulate(reply),
                         _ => {
-                            self.counters.invalid_responses.fetch_add(1, Ordering::Relaxed);
+                            self.counters
+                                .invalid_responses
+                                .fetch_add(1, Ordering::Relaxed);
                             invalid_reply = true;
                         }
                     }
-                    if response.is_none() { response = Some(received); }
+                    if response.is_none() {
+                        response = Some(received);
+                    }
                 }
                 _ if response.is_some() => {
                     // The SDK retries from the original encoded body. Once
@@ -186,8 +200,10 @@ impl<C: HttpClient> PayloadClient<C> {
             // Retrying an individually oversized record cannot make it fit.
             // Return OTLP partial success so the SDK reports the rejection
             // without resending an impossible payload indefinitely.
-            None if dropped => Response::builder().status(200)
-                .header("content-type", "application/x-protobuf").body(Bytes::new())?,
+            None if dropped => Response::builder()
+                .status(200)
+                .header("content-type", "application/x-protobuf")
+                .body(Bytes::new())?,
             None => return Err("split OTLP request produced no records".into()),
         };
         *response.body_mut() = Bytes::from(combined.encode_to_vec());
@@ -220,7 +236,9 @@ macro_rules! combine_reply {
     ($response:ty, $partial:ty, $count:ident) => {
         impl Reply for $response {
             fn valid(&self) -> bool {
-                self.partial_success.as_ref().is_none_or(|partial| partial.$count >= 0)
+                self.partial_success
+                    .as_ref()
+                    .is_none_or(|partial| partial.$count >= 0)
             }
             fn add_oversized(&mut self) {
                 let partial = self.partial_success.get_or_insert_with(<$partial>::default);
@@ -233,7 +251,9 @@ macro_rules! combine_reply {
                 if let Some(mut next) = next.partial_success {
                     if let Some(current) = &mut self.partial_success {
                         current.$count = current.$count.saturating_add(next.$count);
-                        if current.error_message.is_empty() { current.error_message = bounded_diagnostic(next.error_message); }
+                        if current.error_message.is_empty() {
+                            current.error_message = bounded_diagnostic(next.error_message);
+                        }
                     } else {
                         next.error_message = bounded_diagnostic(next.error_message);
                         self.partial_success = Some(next);
@@ -243,9 +263,21 @@ macro_rules! combine_reply {
         }
     };
 }
-combine_reply!(ExportTraceServiceResponse, ExportTracePartialSuccess, rejected_spans);
-combine_reply!(ExportLogsServiceResponse, ExportLogsPartialSuccess, rejected_log_records);
-combine_reply!(ExportMetricsServiceResponse, ExportMetricsPartialSuccess, rejected_data_points);
+combine_reply!(
+    ExportTraceServiceResponse,
+    ExportTracePartialSuccess,
+    rejected_spans
+);
+combine_reply!(
+    ExportLogsServiceResponse,
+    ExportLogsPartialSuccess,
+    rejected_log_records
+);
+combine_reply!(
+    ExportMetricsServiceResponse,
+    ExportMetricsPartialSuccess,
+    rejected_data_points
+);
 
 trait Split: Message + Default {
     type Reply: Reply;
@@ -383,9 +415,7 @@ mod tests {
                 200
             };
             // An empty protobuf response represents full success.
-            Ok(Response::builder()
-                .status(status)
-                .body(Bytes::new())?)
+            Ok(Response::builder().status(status).body(Bytes::new())?)
         }
     }
 
@@ -506,11 +536,17 @@ mod tests {
         let result = futures::executor::block_on(client.send_bytes(original.clone())).unwrap();
         assert!(result.status().is_success());
         let mut compressed_small = request(log_request(&[1]));
-        compressed_small.headers_mut().insert("content-encoding", "gzip".parse().unwrap());
+        compressed_small
+            .headers_mut()
+            .insert("content-encoding", "gzip".parse().unwrap());
         assert!(futures::executor::block_on(client.send_bytes(compressed_small)).is_err());
         let mut repeated = request(log_request(&[1]));
-        repeated.headers_mut().append("content-encoding", "identity".parse().unwrap());
-        repeated.headers_mut().append("content-encoding", "gzip".parse().unwrap());
+        repeated
+            .headers_mut()
+            .append("content-encoding", "identity".parse().unwrap());
+        repeated
+            .headers_mut()
+            .append("content-encoding", "gzip".parse().unwrap());
         assert!(futures::executor::block_on(client.send_bytes(repeated)).is_err());
         let mut large = request(log_request(&[size * 8]));
         large
@@ -518,7 +554,9 @@ mod tests {
             .insert("content-encoding", "gzip".parse().unwrap());
         assert!(futures::executor::block_on(client.send_bytes(large)).is_err());
         let mut mixed_type = request(log_request(&[size * 8]));
-        mixed_type.headers_mut().append("content-type", "application/json".parse().unwrap());
+        mixed_type
+            .headers_mut()
+            .append("content-type", "application/json".parse().unwrap());
         assert!(futures::executor::block_on(client.send_bytes(mixed_type)).is_err());
         assert_eq!(
             client.inner.requests.lock().unwrap()[0].body(),
@@ -549,15 +587,20 @@ mod tests {
         impl HttpClient for MalformedClient {
             async fn send_bytes(&self, _: Request<Bytes>) -> Result<Response<Bytes>, HttpError> {
                 self.0.fetch_add(1, Ordering::Relaxed);
-                Ok(Response::builder().status(200).body(Bytes::from_static(b"not protobuf"))?)
+                Ok(Response::builder()
+                    .status(200)
+                    .body(Bytes::from_static(b"not protobuf"))?)
             }
         }
         let client = PayloadClient {
-            inner: MalformedClient::default(), signal: Signal::Logs,
+            inner: MalformedClient::default(),
+            signal: Signal::Logs,
             max_bytes: Some(log_request(&[160]).encoded_len()),
             counters: Arc::new(PayloadCounters::default()),
         };
-        let response = futures::executor::block_on(client.send_bytes(request(log_request(&[160, 160])))).unwrap();
+        let response =
+            futures::executor::block_on(client.send_bytes(request(log_request(&[160, 160]))))
+                .unwrap();
         assert_eq!(response.status(), 422);
         assert_eq!(client.inner.0.load(Ordering::Relaxed), 2);
         assert_eq!(client.counters.snapshot().invalid_responses, 2);
@@ -571,15 +614,25 @@ mod tests {
         impl HttpClient for InvalidCountClient {
             async fn send_bytes(&self, _: Request<Bytes>) -> Result<Response<Bytes>, HttpError> {
                 let index = self.0.fetch_add(1, Ordering::Relaxed);
-                let body = ExportLogsServiceResponse { partial_success: Some(ExportLogsPartialSuccess {
-                    rejected_log_records: if index == 0 { 1 } else { -1 }, error_message: String::new(),
-                }) }.encode_to_vec();
+                let body = ExportLogsServiceResponse {
+                    partial_success: Some(ExportLogsPartialSuccess {
+                        rejected_log_records: if index == 0 { 1 } else { -1 },
+                        error_message: String::new(),
+                    }),
+                }
+                .encode_to_vec();
                 Ok(Response::builder().status(200).body(body.into())?)
             }
         }
-        let client = PayloadClient { inner: InvalidCountClient::default(), signal: Signal::Logs,
-            max_bytes: Some(log_request(&[160]).encoded_len()), counters: Arc::new(PayloadCounters::default()) };
-        let response = futures::executor::block_on(client.send_bytes(request(log_request(&[160, 160])))).unwrap();
+        let client = PayloadClient {
+            inner: InvalidCountClient::default(),
+            signal: Signal::Logs,
+            max_bytes: Some(log_request(&[160]).encoded_len()),
+            counters: Arc::new(PayloadCounters::default()),
+        };
+        let response =
+            futures::executor::block_on(client.send_bytes(request(log_request(&[160, 160]))))
+                .unwrap();
         assert_eq!(response.status(), 422);
         assert_eq!(client.counters.snapshot().invalid_responses, 1);
         assert_eq!(client.inner.0.load(Ordering::Relaxed), 2);
@@ -593,20 +646,33 @@ mod tests {
         impl HttpClient for PartialClient {
             async fn send_bytes(&self, _: Request<Bytes>) -> Result<Response<Bytes>, HttpError> {
                 let index = self.0.fetch_add(1, Ordering::Relaxed) + 1;
-                let body = ExportLogsServiceResponse { partial_success: Some(ExportLogsPartialSuccess {
-                    rejected_log_records: index as i64, error_message: format!("part {index}"),
-                }) }.encode_to_vec();
-                Ok(Response::builder().status(200).header("content-length", body.len()).body(body.into())?)
+                let body = ExportLogsServiceResponse {
+                    partial_success: Some(ExportLogsPartialSuccess {
+                        rejected_log_records: index as i64,
+                        error_message: format!("part {index}"),
+                    }),
+                }
+                .encode_to_vec();
+                Ok(Response::builder()
+                    .status(200)
+                    .header("content-length", body.len())
+                    .body(body.into())?)
             }
         }
         let client = PayloadClient {
-            inner: PartialClient::default(), signal: Signal::Logs,
+            inner: PartialClient::default(),
+            signal: Signal::Logs,
             max_bytes: Some(log_request(&[160]).encoded_len()),
             counters: Arc::new(PayloadCounters::default()),
         };
-        let response = futures::executor::block_on(client.send_bytes(request(log_request(&[160, 160])))).unwrap();
+        let response =
+            futures::executor::block_on(client.send_bytes(request(log_request(&[160, 160]))))
+                .unwrap();
         assert!(response.headers().get("content-length").is_none());
-        let partial = ExportLogsServiceResponse::decode(response.body().clone()).unwrap().partial_success.unwrap();
+        let partial = ExportLogsServiceResponse::decode(response.body().clone())
+            .unwrap()
+            .partial_success
+            .unwrap();
         assert_eq!(partial.rejected_log_records, 3);
         assert_eq!(partial.error_message, "part 1");
         assert_eq!(client.inner.0.load(Ordering::Relaxed), 2);
@@ -614,15 +680,24 @@ mod tests {
 
     #[test]
     fn negative_rejection_counts_are_invalid_for_all_signals() {
-        let logs = ExportLogsServiceResponse { partial_success: Some(ExportLogsPartialSuccess {
-            rejected_log_records: -1, error_message: String::new(),
-        }) };
-        let traces = ExportTraceServiceResponse { partial_success: Some(ExportTracePartialSuccess {
-            rejected_spans: -1, error_message: String::new(),
-        }) };
-        let metrics = ExportMetricsServiceResponse { partial_success: Some(ExportMetricsPartialSuccess {
-            rejected_data_points: -1, error_message: String::new(),
-        }) };
+        let logs = ExportLogsServiceResponse {
+            partial_success: Some(ExportLogsPartialSuccess {
+                rejected_log_records: -1,
+                error_message: String::new(),
+            }),
+        };
+        let traces = ExportTraceServiceResponse {
+            partial_success: Some(ExportTracePartialSuccess {
+                rejected_spans: -1,
+                error_message: String::new(),
+            }),
+        };
+        let metrics = ExportMetricsServiceResponse {
+            partial_success: Some(ExportMetricsPartialSuccess {
+                rejected_data_points: -1,
+                error_message: String::new(),
+            }),
+        };
         assert!(!logs.valid());
         assert!(!traces.valid());
         assert!(!metrics.valid());
@@ -635,51 +710,74 @@ mod tests {
         for first_empty in [false, true] {
             let mut reply = ExportLogsServiceResponse::default();
             if first_empty {
-                reply.accumulate(ExportLogsServiceResponse { partial_success: Some(ExportLogsPartialSuccess {
-                    rejected_log_records: 1, error_message: String::new(),
-                }) });
+                reply.accumulate(ExportLogsServiceResponse {
+                    partial_success: Some(ExportLogsPartialSuccess {
+                        rejected_log_records: 1,
+                        error_message: String::new(),
+                    }),
+                });
             }
-            reply.accumulate(ExportLogsServiceResponse { partial_success: Some(ExportLogsPartialSuccess {
-                rejected_log_records: 2, error_message: message.clone(),
-            }) });
+            reply.accumulate(ExportLogsServiceResponse {
+                partial_success: Some(ExportLogsPartialSuccess {
+                    rejected_log_records: 2,
+                    error_message: message.clone(),
+                }),
+            });
             let partial = reply.partial_success.unwrap();
             assert_eq!(partial.error_message, "a".repeat(1023));
-            assert_eq!(partial.rejected_log_records, if first_empty { 3 } else { 2 });
+            assert_eq!(
+                partial.rejected_log_records,
+                if first_empty { 3 } else { 2 }
+            );
         }
     }
 
     #[test]
     fn combines_rejections_and_warnings_from_every_split_response() {
         use opentelemetry_proto::tonic::collector::{
-            logs::v1::ExportLogsPartialSuccess,
-            metrics::v1::ExportMetricsPartialSuccess,
+            logs::v1::ExportLogsPartialSuccess, metrics::v1::ExportMetricsPartialSuccess,
             trace::v1::ExportTracePartialSuccess,
         };
         let mut logs = ExportLogsServiceResponse::default();
-        logs.accumulate(ExportLogsServiceResponse { partial_success: Some(ExportLogsPartialSuccess {
-            rejected_log_records: 2, error_message: "first".into(),
-        }) });
-        logs.accumulate(ExportLogsServiceResponse { partial_success: Some(ExportLogsPartialSuccess {
-            rejected_log_records: 3, error_message: "second".into(),
-        }) });
+        logs.accumulate(ExportLogsServiceResponse {
+            partial_success: Some(ExportLogsPartialSuccess {
+                rejected_log_records: 2,
+                error_message: "first".into(),
+            }),
+        });
+        logs.accumulate(ExportLogsServiceResponse {
+            partial_success: Some(ExportLogsPartialSuccess {
+                rejected_log_records: 3,
+                error_message: "second".into(),
+            }),
+        });
         let logs = ExportLogsServiceResponse::decode(logs.encode_to_vec().as_slice()).unwrap();
         let partial = logs.partial_success.unwrap();
         assert_eq!(partial.rejected_log_records, 5);
         assert_eq!(partial.error_message, "first");
 
         let mut traces = ExportTraceServiceResponse::default();
-        traces.accumulate(ExportTraceServiceResponse { partial_success: Some(ExportTracePartialSuccess {
-            rejected_spans: 0, error_message: "warning".into(),
-        }) });
+        traces.accumulate(ExportTraceServiceResponse {
+            partial_success: Some(ExportTracePartialSuccess {
+                rejected_spans: 0,
+                error_message: "warning".into(),
+            }),
+        });
         assert_eq!(traces.partial_success.unwrap().error_message, "warning");
 
         let mut metrics = ExportMetricsServiceResponse::default();
-        metrics.accumulate(ExportMetricsServiceResponse { partial_success: Some(ExportMetricsPartialSuccess {
-            rejected_data_points: i64::MAX, error_message: String::new(),
-        }) });
-        metrics.accumulate(ExportMetricsServiceResponse { partial_success: Some(ExportMetricsPartialSuccess {
-            rejected_data_points: 1, error_message: "full".into(),
-        }) });
+        metrics.accumulate(ExportMetricsServiceResponse {
+            partial_success: Some(ExportMetricsPartialSuccess {
+                rejected_data_points: i64::MAX,
+                error_message: String::new(),
+            }),
+        });
+        metrics.accumulate(ExportMetricsServiceResponse {
+            partial_success: Some(ExportMetricsPartialSuccess {
+                rejected_data_points: 1,
+                error_message: "full".into(),
+            }),
+        });
         let partial = metrics.partial_success.unwrap();
         assert_eq!(partial.rejected_data_points, i64::MAX);
         assert_eq!(partial.error_message, "full");

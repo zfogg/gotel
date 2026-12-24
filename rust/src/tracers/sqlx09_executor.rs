@@ -5,12 +5,12 @@
 //! Streaming spans stay open until EOF, error or drop. Bind values are never inspected
 //! for telemetry. Native transactions remain application-owned;
 //! wrap `&mut *transaction` as required by SQLx's executor trait.
-use sqlx09 as sqlx;
 use super::SqlPolicy;
 use crate::{Application, NamingError, Operation, Outcome, SqlTracer};
 use futures_core::{future::BoxFuture, stream::BoxStream, Stream};
 use opentelemetry::{trace::FutureExt, Context};
 use sqlx::{Database, Describe, Either, Error, Execute, SqlStr};
+use sqlx09 as sqlx;
 use std::{
     fmt,
     marker::PhantomData,

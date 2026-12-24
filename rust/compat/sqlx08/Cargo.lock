@@ -330,6 +330,7 @@ dependencies = [
 name = "gotel"
 version = "0.18.0"
 dependencies = [
+ "crossbeam-queue",
  "futures-core",
  "opentelemetry",
  "opentelemetry_sdk",
