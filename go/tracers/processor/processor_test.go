@@ -2,6 +2,7 @@ package processor
 
 import (
 	"context"
+	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -60,5 +61,51 @@ func TestDisableSpanNamePrefixPreservesRetention(t *testing.T) {
 	defer ex.mu.Unlock()
 	if len(ex.spans) != 1 || ex.spans[0].Name() != "job" || ex.spans[0].Status().Code != 2 {
 		t.Fatal("name policy changed retention or error status")
+	}
+}
+
+type blockedExporter struct {
+	started, release chan struct{}
+	sizes            []int
+}
+
+func (e *blockedExporter) ExportSpans(_ context.Context, spans []sdktrace.ReadOnlySpan) error {
+	if len(e.sizes) == 0 {
+		close(e.started)
+		<-e.release
+	}
+	e.sizes = append(e.sizes, len(spans))
+	return nil
+}
+func (*blockedExporter) Shutdown(context.Context) error { return nil }
+
+func TestBacklogCoalescesWithoutSplittingTraces(t *testing.T) {
+	ex := &blockedExporter{started: make(chan struct{}), release: make(chan struct{})}
+	p := New(Config{Application: gotel.NewApplication("test"), Exporter: ex, BatchSpanLimit: 4})
+	provider := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(p))
+	tracer := provider.Tracer("test")
+	emit := func(n int) {
+		ctx, root := tracer.Start(t.Context(), "root")
+		for i := 1; i < n; i++ {
+			_, child := tracer.Start(ctx, "child")
+			child.End()
+		}
+		root.End()
+	}
+	emit(1)
+	<-ex.started
+	for _, n := range []int{2, 1, 2, 2, 6, 1} {
+		emit(n)
+	}
+	close(ex.release)
+	if err := provider.ForceFlush(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	emit(2)
+	if err := provider.Shutdown(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(ex.sizes, []int{1, 3, 4, 6, 1, 2}) {
+		t.Fatalf("export sizes %v", ex.sizes)
 	}
 }

@@ -19,10 +19,13 @@ import (
 
 type Config struct {
 	// Omit the application's name from exported spans, preserving retention keys.
-	DisableSpanNamePrefix               bool
-	Application                         gotel.Application
-	Exporter                            sdktrace.SpanExporter
-	ExportTimeout                       time.Duration
+	DisableSpanNamePrefix bool
+	Application           gotel.Application
+	Exporter              sdktrace.SpanExporter
+	ExportTimeout         time.Duration
+	// BatchSpanLimit combines already queued complete traces up to this many
+	// spans. Zero keeps one trace per export. Larger traces still travel alone.
+	BatchSpanLimit                      int
 	QueueLimit, SpanLimit, HealthyEvery int
 }
 type operationKey struct{}
@@ -105,21 +108,21 @@ type pendingTrace struct {
 	oversized      bool
 }
 type wholeTraceProcessor struct {
-	control, mu                   sync.Mutex
-	active                        map[trace.TraceID]*pendingTrace
-	queue                         chan traceBatch
-	queued, queueLimit, spanLimit int
-	stopped                       bool
-	exporter                      sdktrace.SpanExporter
-	timeout                       time.Duration
-	dropped, droppedSpans         metric.Int64Counter
+	control, mu                               sync.Mutex
+	active                                    map[trace.TraceID]*pendingTrace
+	queue                                     chan traceBatch
+	queued, queueLimit, spanLimit, batchLimit int
+	stopped                                   bool
+	exporter                                  sdktrace.SpanExporter
+	timeout                                   time.Duration
+	dropped, droppedSpans                     metric.Int64Counter
 }
 
 func newWholeTraceProcessor(c Config) *wholeTraceProcessor {
 	meter := otel.Meter(c.Application.Prefix() + "/telemetry")
 	d, _ := meter.Int64Counter(c.Application.Prefix() + ".telemetry.dropped_traces")
 	ds, _ := meter.Int64Counter(c.Application.Prefix() + ".telemetry.dropped_spans")
-	p := &wholeTraceProcessor{active: map[trace.TraceID]*pendingTrace{}, queue: make(chan traceBatch, c.QueueLimit), queueLimit: c.QueueLimit, spanLimit: c.SpanLimit, exporter: c.Exporter, timeout: c.ExportTimeout, dropped: d, droppedSpans: ds}
+	p := &wholeTraceProcessor{active: map[trace.TraceID]*pendingTrace{}, queue: make(chan traceBatch, c.QueueLimit), queueLimit: c.QueueLimit, batchLimit: c.BatchSpanLimit, spanLimit: c.SpanLimit, exporter: c.Exporter, timeout: c.ExportTimeout, dropped: d, droppedSpans: ds}
 	go p.run()
 	return p
 }
@@ -192,31 +195,57 @@ func (p *wholeTraceProcessor) OnEnd(s sdktrace.ReadOnlySpan) {
 	}
 }
 func (p *wholeTraceProcessor) run() {
-	for item := range p.queue {
-		if len(item.spans) > 0 {
-			p.mu.Lock()
-			p.queued -= len(item.spans)
-			p.mu.Unlock()
-			ctx, cancel := context.WithTimeout(context.Background(), p.timeout)
-			err := p.exporter.ExportSpans(ctx, item.spans)
-			cancel()
-			if err != nil {
-				p.drop(len(item.spans), "export_error")
-				otel.Handle(err)
-			}
-		}
-		if item.stop {
-			ctx, cancel := context.WithTimeout(context.Background(), p.timeout)
-			err := p.exporter.Shutdown(ctx)
-			cancel()
-			item.done <- err
-			return
+	// Peek by retaining at most one item, still charged to queued. Never
+	// merge across a ForceFlush or Shutdown barrier, or wait to fill a batch.
+	var item traceBatch
+	for {
+		if item.spans == nil && item.done == nil {
+			item = <-p.queue
 		}
 		if item.done != nil {
+			if item.stop {
+				ctx, cancel := context.WithTimeout(context.Background(), p.timeout)
+				err := p.exporter.Shutdown(ctx)
+				cancel()
+				item.done <- err
+				return
+			}
 			item.done <- nil
+			item = traceBatch{}
+			continue
+		}
+		spans := item.spans
+		item = traceBatch{}
+		traces := 1
+	collect:
+		for len(spans) < p.batchLimit {
+			select {
+			case next := <-p.queue:
+				if next.done != nil || len(spans)+len(next.spans) > p.batchLimit {
+					item = next
+					break collect
+				}
+				spans = append(spans, next.spans...)
+				traces++
+			default:
+				break collect
+			}
+		}
+		p.mu.Lock()
+		p.queued -= len(spans)
+		p.mu.Unlock()
+		ctx, cancel := context.WithTimeout(context.Background(), p.timeout)
+		err := p.exporter.ExportSpans(ctx, spans)
+		cancel()
+		if err != nil {
+			opts := metric.WithAttributes(attribute.String("reason", "export_error"))
+			p.dropped.Add(context.Background(), int64(traces), opts)
+			p.droppedSpans.Add(context.Background(), int64(len(spans)), opts)
+			otel.Handle(err)
 		}
 	}
 }
+
 func (p *wholeTraceProcessor) barrier(ctx context.Context, stop bool) error {
 	item := traceBatch{done: make(chan error, 1), stop: stop}
 	select {
