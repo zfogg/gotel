@@ -1,5 +1,5 @@
 //! Bounded metric windows and one-shot gauge observations.
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, TryLockError};
 
 use opentelemetry::{metrics::Meter, KeyValue};
 
@@ -23,11 +23,10 @@ impl WindowGauge {
             .f64_observable_gauge(name)
             .with_unit(unit)
             .with_callback(move |gauge| {
-                if let Some(point) = observation
-                    .lock()
-                    .ok()
-                    .and_then(|mut pending| pending.take())
-                {
+                let point = observation.lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .take();
+                if let Some(point) = point {
                     gauge.observe(point.value, &point.labels);
                 }
             })
@@ -37,19 +36,41 @@ impl WindowGauge {
 
     /// Replace the pending observation with the latest value.
     pub fn record(&self, value: f64, labels: &[KeyValue]) {
-        if let Ok(mut pending) = self.pending.lock() {
-            *pending = Some(WindowPoint {
-                value,
-                labels: labels.to_vec(),
-            });
-        }
+        let mut pending = self.pending.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        *pending = Some(WindowPoint {
+            value,
+            labels: labels.to_vec(),
+        });
+    }
+
+    /// Attempt to replace the pending point without waiting for a collector
+    /// or another producer. Returns false if the slot is busy; callers may
+    /// count or coalesce dropped observations according to their policy.
+    pub fn try_record(&self, value: f64, labels: &[KeyValue]) -> bool {
+        let mut pending = match self.pending.try_lock() {
+            Ok(pending) => pending,
+            Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+            Err(TryLockError::WouldBlock) => return false,
+        };
+        *pending = Some(WindowPoint { value, labels: labels.to_vec() });
+        true
+    }
+
+    /// Attempt to discard the pending observation without waiting. A false
+    /// return means the caller may retry after the concurrent operation ends.
+    pub fn try_clear(&self) -> bool {
+        let mut pending = match self.pending.try_lock() {
+            Ok(pending) => pending,
+            Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+            Err(TryLockError::WouldBlock) => return false,
+        };
+        *pending = None;
+        true
     }
 
     /// Discard pending values or buffered samples.
     pub fn clear(&self) {
-        if let Ok(mut pending) = self.pending.lock() {
-            *pending = None;
-        }
+        *self.pending.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
     }
 }
 
@@ -161,6 +182,37 @@ mod tests {
         gauge.clear();
         provider.force_flush().unwrap();
         assert_eq!(snapshots(), 1);
+
+        // A producer panic must not make subsequent successful submissions
+        // invisible to the collector forever.
+        let pending = gauge.pending.clone();
+        let _ = std::thread::spawn(move || {
+            let _held = pending.lock().unwrap();
+            panic!("poison gauge slot");
+        }).join();
+        assert!(gauge.try_record(3.0, &[]));
+        provider.force_flush().unwrap();
+        assert_eq!(snapshots(), 2);
+        gauge.record(4.0, &[]);
+        gauge.clear();
+        provider.force_flush().unwrap();
+        assert_eq!(snapshots(), 2);
+    }
+
+    #[test]
+    fn nonblocking_window_updates_report_a_busy_slot() {
+        let provider = opentelemetry_sdk::metrics::SdkMeterProvider::builder().build();
+        let gauge = WindowGauge::new(&provider.meter("test"), "test.nonblocking", "1");
+        assert!(gauge.try_record(1.0, &[]));
+        let held = gauge.pending.lock().unwrap();
+        assert!(!gauge.try_record(2.0, &[]));
+        assert!(!gauge.try_clear());
+        assert_eq!(held.as_ref().unwrap().value, 1.0);
+        drop(held);
+        assert!(gauge.try_record(2.0, &[]));
+        assert_eq!(gauge.pending.lock().unwrap().as_ref().unwrap().value, 2.0);
+        assert!(gauge.try_clear());
+        assert!(gauge.pending.lock().unwrap().is_none());
     }
 
     #[test]

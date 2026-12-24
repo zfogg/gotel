@@ -315,6 +315,69 @@ fn exports_only_the_signals_selected_by_the_host() {
 }
 
 #[test]
+fn all_grpc_transports_reject_an_unenforceable_byte_limit() {
+    let result = Application::otlp_mixed(
+        ApplicationConfig::new("grpc-byte-limit"),
+        DeliveryConfig { max_request_bytes: Some(4096), ..DeliveryConfig::default() },
+        [Some(opentelemetry_otlp::Protocol::Grpc), None, None],
+        crate::otlp_env::EndpointDefaults::default(),
+    );
+    assert!(result.is_err());
+}
+
+#[test]
+fn explicit_http_json_rejects_protobuf_byte_splitting() {
+    let mut config = ApplicationConfig::new("json-byte-limit");
+    config.signals = OtlpSignals { traces: true, metrics: false, logs: false };
+    let result = Application::otlp_with_transports(
+        config,
+        DeliveryConfig { max_request_bytes: Some(4096), ..DeliveryConfig::default() },
+        OtlpTransports::uniform(OtlpTransport::HttpJson),
+    );
+    assert!(result.is_err());
+}
+
+#[test]
+fn explicit_http_json_exports_a_trace_to_localhost() {
+    use crate::otlp_tests::TestHttpCollector;
+    use std::process::Command;
+
+    const CHILD: &str = "GOTEL_TEST_EXPLICIT_JSON_CHILD";
+    if let Some(endpoint) = std::env::var_os(CHILD) {
+        let mut config = ApplicationConfig::new("explicit-json");
+        config.endpoint = Some(endpoint.to_string_lossy().into_owned());
+        config.bypass_proxy = true;
+        config.signals = OtlpSignals { traces: true, metrics: false, logs: false };
+        config.sampler = Some(Sampler::AlwaysOn);
+        let app = Application::otlp_with_transports(
+            config,
+            DeliveryConfig { request_timeout: Some(Duration::from_secs(2)), ..DeliveryConfig::default() },
+            OtlpTransports::uniform(OtlpTransport::HttpJson),
+        ).unwrap();
+        app.operation(&opentelemetry::Context::new(), "json-export", SpanKind::Internal)
+            .unwrap().finish(Outcome::Success, None);
+        app.begin_shutdown().unwrap().wait(Duration::from_secs(4)).unwrap();
+        return;
+    }
+
+    let collector = TestHttpCollector::start();
+    let mut child = Command::new(std::env::current_exe().unwrap());
+    for (name, _) in std::env::vars_os() {
+        if name.to_string_lossy().starts_with("OTEL_") {
+            child.env_remove(name);
+        }
+    }
+    let output = child.args(["--exact", "grpc_tests::explicit_http_json_exports_a_trace_to_localhost"])
+        .env(CHILD, &collector.endpoint).output().unwrap();
+    let requests = collector.stop();
+    assert!(output.status.success(), "JSON export child failed: {}", String::from_utf8_lossy(&output.stderr));
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].0, "/v1/traces");
+    let body: serde_json::Value = serde_json::from_slice(&requests[0].1).unwrap();
+    assert!(body.get("resourceSpans").and_then(|v| v.as_array()).is_some_and(|v| !v.is_empty()));
+}
+
+#[test]
 fn routes_mixed_protocols_to_their_signal_endpoints() {
     use crate::otlp_tests::TestHttpCollector;
     use prost::Message;

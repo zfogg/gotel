@@ -1,18 +1,18 @@
 use crate::{
-    application::{http_exporters, telemetry_resource, OtlpExporters},
-    otlp_env::{EndpointDefaults, Signal},
     Application, ApplicationConfig, DeliveryConfig, InitError, Namer,
+    application::{OtlpExporters, http_exporters, telemetry_resource},
+    otlp_env::{EndpointDefaults, Signal},
 };
 use opentelemetry_otlp::{Protocol, WithExportConfig, WithTonicConfig};
 use opentelemetry_sdk::{
+    Resource,
     error::OTelSdkResult,
     logs::{LogBatch, LogExporter},
-    metrics::{data::ResourceMetrics, exporter::PushMetricExporter, Temporality},
+    metrics::{Temporality, data::ResourceMetrics, exporter::PushMetricExporter},
     trace::{SpanData, SpanExporter},
-    Resource,
 };
 use std::{
-    future::{poll_fn, Future},
+    future::{Future, poll_fn},
     sync::Arc,
     time::Duration,
 };
@@ -23,6 +23,8 @@ use tokio::runtime::{Builder, Handle, Runtime};
 pub enum OtlpTransport {
     /// OTLP over HTTP with protobuf request bodies.
     HttpProtobuf,
+    /// OTLP over HTTP with JSON request bodies.
+    HttpJson,
     /// OTLP over gRPC.
     Grpc,
 }
@@ -68,7 +70,9 @@ impl Application {
 
     /// Build enabled signals with independent OTLP transports. Endpoint and
     /// header overrides still follow the SDK's per-signal environment rules.
-    /// The HTTP payload limit applies only to HTTP exporters.
+    /// The payload byte limit applies only to HTTP/protobuf exporters. JSON
+    /// exporters reject a configured byte limit; a gRPC-only configuration
+    /// rejects it because the limit cannot be enforced.
     pub fn otlp_with_transports(
         config: ApplicationConfig,
         delivery: DeliveryConfig,
@@ -80,6 +84,7 @@ impl Application {
                 .enabled(&config, false)
                 .then(|| match requested[index] {
                     OtlpTransport::HttpProtobuf => Protocol::HttpBinary,
+                    OtlpTransport::HttpJson => Protocol::HttpJson,
                     OtlpTransport::Grpc => Protocol::Grpc,
                 })
         });
@@ -93,6 +98,12 @@ impl Application {
         defaults: EndpointDefaults<'_>,
     ) -> Result<Self, InitError> {
         delivery.validate()?;
+        if delivery.max_request_bytes.is_some()
+            && protocols.contains(&Some(Protocol::Grpc))
+            && !protocols.contains(&Some(Protocol::HttpBinary))
+        {
+            return Err("OTLP request byte splitting requires an HTTP/protobuf exporter".into());
+        }
         let names = Namer::new(
             config
                 .span_namespace
@@ -117,12 +128,16 @@ impl Application {
             )?,
             None => OtlpExporters::default(),
         };
+        let critical_span_names = config.critical_span_names;
+        let sampler = config.sampler;
         let resource = telemetry_resource(config.service_name, config.resources);
         Ok(Self::with_otlp_exporters(
             names,
             resource,
             delivery,
             payload,
+            critical_span_names,
+            sampler,
             (
                 TransportExporter::select(http_traces, grpc_traces, &driver),
                 TransportExporter::select(http_metrics, grpc_metrics, &driver),
@@ -154,7 +169,7 @@ fn grpc_exporters(
                 if let Some(endpoint) = endpoint {
                     builder = builder.with_endpoint(endpoint);
                 }
-                if let Some(timeout) = delivery.request_timeout {
+                if let Some(timeout) = delivery.request_timeout_for(signal) {
                     builder = builder.with_timeout(timeout);
                 }
                 Some(builder.build()?)
