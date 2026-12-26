@@ -6,6 +6,7 @@
 #[cfg(any(
     feature = "db-sqlx",
     feature = "db-sqlx-09",
+    feature = "db-tokio-postgres",
     feature = "db-rusqlite",
     feature = "db-duckdb",
     feature = "db-clickhouse"
@@ -14,6 +15,7 @@ mod policy;
 #[cfg(any(
     feature = "db-sqlx",
     feature = "db-sqlx-09",
+    feature = "db-tokio-postgres",
     feature = "db-rusqlite",
     feature = "db-duckdb",
     feature = "db-clickhouse"
@@ -56,6 +58,8 @@ pub mod sqlx09_executor;
     )
 ))]
 mod tests;
+#[cfg(feature = "db-tokio-postgres")]
+pub mod tokio_postgres;
 #[cfg(feature = "tracing")]
 pub mod tracing;
 #[cfg(feature = "http-ureq")]

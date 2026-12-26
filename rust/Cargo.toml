@@ -33,6 +33,7 @@ db-rusqlite = ["sql", "dep:rusqlite"]
 db-duckdb = ["sql", "dep:duckdb"]
 db-clickhouse = ["sql", "dep:clickhouse", "dep:serde"]
 db-sqlx-09 = ["sql", "dep:sqlx09", "dep:futures-core", "dep:pin-project-lite"]
+db-tokio-postgres = ["sql", "dep:tokio-postgres"]
 redis = ["dep:redis"]
 
 [dependencies]
@@ -62,6 +63,7 @@ http-body = { version = "1", optional = true }
 pin-project-lite = { version = "0.2", optional = true }
 sqlx = { version = "0.8.6", default-features = false, optional = true }
 sqlx09 = { package = "sqlx", version = "0.9.1", default-features = false, features = ["macros"], optional = true }
+tokio-postgres = { version = "0.7.19", default-features = false, features = ["runtime"], optional = true }
 rusqlite = { version = "0.43.0", default-features = false, features = ["bundled", "cache"], optional = true }
 duckdb = { version = "1.20000.1", optional = true }
 clickhouse = { version = "0.15.3", default-features = false, optional = true }
