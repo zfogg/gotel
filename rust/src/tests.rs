@@ -123,6 +123,7 @@ fn sql_parents_results_privacy_and_wire_metadata() {
     assert_eq!(child.parent_span_id, query.span_context.span_id());
     assert!(!format!("{spans:?}").contains("PRIVATE_LITERAL"));
     assert_eq!(attr(query, "operation.outcome"), &Value::from("success"));
+    assert_eq!(attr(query, "gotel.db.query.name"), &Value::from("ReadWidget"));
     assert_eq!(query.status, Status::Ok);
     assert!(attr(query, "gotel.db.query.fingerprint")
         .as_str()
