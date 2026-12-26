@@ -120,10 +120,13 @@ impl SqlTracer {
             supplied_slots,
             analysis: options,
         } = query;
-        let name = self
-            .namer
-            .name(operation)
-            .unwrap_or_else(|_| self.namer.name("SQL").expect("validated namespace"));
+        let (name, query_name) = match self.namer.name(operation) {
+            Ok(name) => (name, operation),
+            Err(_) => (
+                self.namer.name("SQL").expect("validated namespace"),
+                "SQL",
+            ),
+        };
         let policy = AnalysisOptions {
             dialect: self.dialect,
             ..options
@@ -131,6 +134,7 @@ impl SqlTracer {
         let mut attributes = vec![
             KeyValue::new("db.system.name", self.system()),
             KeyValue::new("db.namespace", self.namespace.clone()),
+            KeyValue::new("gotel.db.query.name", query_name),
             KeyValue::new("gotel.db.query.original_length", sql.len() as i64),
             KeyValue::new("gotel.db.query.diagnostic_schema_version", 1i64),
         ];
@@ -165,10 +169,17 @@ impl SqlTracer {
             .find(|a| a.key.as_str() == "db.operation.name")
             .map(|a| a.value.clone())
             .unwrap_or_else(|| "SQL".into());
+        let query_name = metadata
+            .attributes
+            .iter()
+            .find(|a| a.key.as_str() == "gotel.db.query.name")
+            .map(|a| a.value.clone())
+            .unwrap_or_else(|| "SQL".into());
         let labels = vec![
             KeyValue::new("db.system.name", self.system()),
             KeyValue::new("db.namespace", self.namespace.clone()),
             KeyValue::new("db.operation.name", operation),
+            KeyValue::new("gotel.db.query.name", query_name),
         ];
         let span = self
             .tracer
