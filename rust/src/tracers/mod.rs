@@ -5,6 +5,7 @@
 #![doc = include_str!("../../ADAPTERS.md")]
 #[cfg(any(
     feature = "db-sqlx",
+    feature = "db-sqlx-09",
     feature = "db-rusqlite",
     feature = "db-duckdb",
     feature = "db-clickhouse"
@@ -12,6 +13,7 @@
 mod policy;
 #[cfg(any(
     feature = "db-sqlx",
+    feature = "db-sqlx-09",
     feature = "db-rusqlite",
     feature = "db-duckdb",
     feature = "db-clickhouse"
