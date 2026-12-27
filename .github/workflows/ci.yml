@@ -57,10 +57,29 @@ jobs:
         run: uv pip install --system -r c/tests/requirements-grpc.txt
       - name: Install Linux dependencies
         if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y clang cmake ninja-build libsqlite3-dev libssl-dev libpcre2-dev python3
+        run: |
+          sudo apt-get update && sudo apt-get install -y clang lld mold cmake ninja-build libsqlite3-dev libssl-dev libpcre2-dev python3
+          wild_ver="0.11.0"
+          wild_tar="wild-linker-${wild_ver}-x86_64-unknown-linux-gnu.tar.gz"
+          curl -fsSL "https://github.com/wild-linker/wild/releases/download/${wild_ver}/${wild_tar}" -o "/tmp/${wild_tar}"
+          echo "25012a78de164686f552b7703b5d0223adab4829c79cd1fb351108221d61c7d8  /tmp/${wild_tar}" | sha256sum -c -
+          tar -xzf "/tmp/${wild_tar}" -C /tmp
+          sudo install -m 0755 "/tmp/wild-linker-${wild_ver}-x86_64-unknown-linux-gnu/wild" /usr/local/bin/wild
+          sudo ln -sf /usr/local/bin/wild /usr/local/bin/ld.wild
       - name: Install macOS dependencies
         if: runner.os == 'macOS'
-        run: brew install llvm ninja openssl@3 sqlite pcre2
+        run: |
+          brew install llvm ninja openssl@3 sqlite pcre2
+          if [[ "$(uname -m)" == "arm64" ]]; then
+            mold_ver="3.1.0"
+            mold_tar="mold-${mold_ver}-arm64-macos.tar.gz"
+            curl -fsSL "https://github.com/rui314/mold/releases/download/v${mold_ver}/${mold_tar}" -o "/tmp/${mold_tar}"
+            echo "32602187f7f472116b528c996ff0f2b6ec86c0f63f2fc0aeb166e5006ac4ba30  /tmp/${mold_tar}" | shasum -a 256 -c -
+            tar -xzf "/tmp/${mold_tar}" -C /tmp
+            mkdir -p /opt/homebrew/bin
+            install -m 0755 "/tmp/mold-${mold_ver}-arm64-macos/bin/mold" /opt/homebrew/bin/mold
+            ln -sf /opt/homebrew/bin/mold /opt/homebrew/bin/ld64.mold
+          fi
       - uses: ilammy/msvc-dev-cmd@v1
         if: runner.os == 'Windows'
       - name: Install LLVM for the MSVC standard library

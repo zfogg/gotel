@@ -151,3 +151,6 @@ endif()
 if(GOTEL_BUILD_TEST_SUPPORT)
   add_subdirectory(tests)
 endif()
+
+include(${CMAKE_CURRENT_SOURCE_DIR}/deps/cmake-utils/build_system/LinkerSummary.cmake)
+cmake_utils_log_toolchain_summary()
