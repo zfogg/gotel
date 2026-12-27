@@ -16,6 +16,7 @@ checksum = "df3ca8d1551af9c10613a1d38022524dc2ea76206f87b36e9d273bbe8e3e8d05"
 dependencies = [
  "cfg-if",
  "const-random",
+ "getrandom 0.3.4",
  "getrandom 0.4.4",
  "once_cell",
  "version_check",
@@ -2757,8 +2758,8 @@ checksum = "8a7852d02fc848982e0c167ef163aaff9cd91dc640ba85e263cb1ce46fae51cd"
 
 [[package]]
 name = "sequel"
-version = "0.2.5"
-source = "git+https://github.com/zfogg/sequel?rev=b1928bab2fc364ca5999bdb90ae2df25618c1621#b1928bab2fc364ca5999bdb90ae2df25618c1621"
+version = "0.5.0"
+source = "git+https://github.com/zfogg/sequel?rev=27a13152f69de7ac004e1485c85669f88be5160e#27a13152f69de7ac004e1485c85669f88be5160e"
 dependencies = [
  "cc",
 ]
@@ -3248,7 +3249,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.4.4",
+ "getrandom 0.3.4",
  "once_cell",
  "rustix",
  "windows-sys 0.61.2",

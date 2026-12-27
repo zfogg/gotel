@@ -56,7 +56,7 @@ if(NOT TARGET sequel::sequel)
   option(SEQUEL_BUILD_CXX "Build Sequel's C++ facade" OFF)
   FetchContent_Declare(sequel
     GIT_REPOSITORY https://github.com/zfogg/sequel.git
-    GIT_TAG b1928bab2fc364ca5999bdb90ae2df25618c1621)
+    GIT_TAG 27a13152f69de7ac004e1485c85669f88be5160e)
   FetchContent_MakeAvailable(sequel)
   if(NOT FETCHCONTENT_SOURCE_DIR_SEQUEL)
     include(cmake/Sequel.cmake)
