@@ -1,8 +1,18 @@
+CMAKE_UTILS_SOURCE_DIR := c
+CMAKE_UTILS_DEFAULT_BUILD_TYPE := Release
+CMAKE_UTILS_ENABLE_TEST_TARGET := 0
+
+include c/deps/cmake-utils/make/cmake.mk
+
 UV ?= uv
 GO ?= go
 PNPM ?= pnpm
 
-.PHONY: sync format format-python format-cx format-c format-cpp lint typecheck test test-python test-go test-typescript test-c check
+.PHONY: help sync format format-python format-cx format-c format-cpp lint typecheck test test-python test-go test-typescript test-c check
+
+help:
+	@echo 'Targets: all build configure reconfigure install uninstall clean distclean rebuild sync format lint typecheck test test-python test-go test-typescript test-c check help'
+	@echo 'Options: DEBUG=$(DEBUG) RELEASE=$(RELEASE) BUILD_TYPE=$(BUILD_TYPE) BUILD_DIR=$(BUILD_DIR) PREFIX=$(PREFIX) DESTDIR=$(DESTDIR) JOBS=$(JOBS) CMAKE_ARGS=...'
 
 sync:
 	$(UV) sync --directory python --all-extras --locked
@@ -41,9 +51,8 @@ test-go:
 test-typescript:
 	$(PNPM) check
 
-# Configure c/build first; see c/README.md for native dependency requirements.
-test-c:
-	cmake --build c/build --parallel 4
-	ctest --test-dir c/build --output-on-failure --parallel 4
+# Configure c/build first (or via `make`); see c/README.md for native dependency requirements.
+test-c: build
+	ctest --test-dir "$(BUILD_DIR)" --output-on-failure --parallel 4
 
 check: lint typecheck test

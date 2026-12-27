@@ -4,6 +4,7 @@ cmake_utils_toolchain_pre_project()
 
 project(gotel VERSION 0.18.0 LANGUAGES C CXX)
 cmake_utils_toolchain_post_project()
+include(GNUInstallDirs)
 include(${CMAKE_CURRENT_SOURCE_DIR}/deps/cmake-utils/CxxApi.cmake)
 option(GOTEL_BUILD_DOCS "Enable API documentation and publication targets" OFF)
 if(GOTEL_BUILD_DOCS)

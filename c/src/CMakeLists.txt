@@ -61,6 +61,15 @@ if(GOTEL_WITH_SQLITE)
   target_compile_definitions(gotel PUBLIC GOTEL_WITH_SQLITE=1)
 endif()
 
+if(PROJECT_IS_TOP_LEVEL OR GOTEL_INSTALL)
+  install(TARGETS gotel
+    ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR}
+    LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}
+    RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+  install(DIRECTORY "${PROJECT_SOURCE_DIR}/include/gotel"
+    DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}")
+endif()
+
 option(GOTEL_BUILD_CXX "Build the C++27 facade" ON)
 if(GOTEL_BUILD_CXX)
   # CMake does not yet map C++27 for Clang, even when Clang supports it.
@@ -108,6 +117,12 @@ endif()
       target_link_options(gotel_cxx INTERFACE -stdlib=libc++)
     endif()
   endif()
-  install(TARGETS gotel_cxx EXPORT gotelTargets)
-  install(DIRECTORY cxx/include/gotel DESTINATION include)
+  if(PROJECT_IS_TOP_LEVEL OR GOTEL_INSTALL)
+    install(TARGETS gotel_cxx
+      ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR}
+      LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}
+      RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+    install(DIRECTORY cxx/include/gotel
+      DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}")
+  endif()
 endif()
