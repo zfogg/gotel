@@ -116,7 +116,7 @@ jobs:
         run: |
           $shared = if ('${{ matrix.library }}' -eq 'shared') { 'ON' } else { 'OFF' }
           cmake -S c -B c/build -G Ninja `
-            -DCMAKE_C_COMPILER=clang-cl -DCMAKE_BUILD_TYPE=Debug `
+            -DCMAKE_C_COMPILER=clang-cl -DCMAKE_CXX_COMPILER=clang-cl -DCMAKE_BUILD_TYPE=Debug `
             -DPython3_EXECUTABLE="$((Get-Command python).Source)" `
             -DCMAKE_TOOLCHAIN_FILE="$env:VCPKG_INSTALLATION_ROOT/scripts/buildsystems/vcpkg.cmake" `
             "-DBUILD_SHARED_LIBS=$shared" -DGOTEL_BUILD_TESTS=ON `
