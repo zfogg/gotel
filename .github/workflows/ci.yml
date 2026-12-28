@@ -15,6 +15,7 @@ permissions:
 jobs:
   gotel:
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
@@ -122,7 +123,7 @@ jobs:
             "-DBUILD_SHARED_LIBS=$shared" -DGOTEL_BUILD_TESTS=ON `
             -DGOTEL_WITH_SQLITE=${{ matrix.sqlite }} -DGOTEL_WITH_GRPC=${{ matrix.grpc }}
       - run: cmake --build c/build --parallel 4
-      - run: ctest --test-dir c/build --output-on-failure --parallel 4
+      - run: ctest --test-dir c/build --output-on-failure --parallel 4 --timeout 120 --interactive-debug-mode 0
       - name: Verify gRPC release ZIP contents
         if: matrix.grpc == 'ON'
         shell: bash
@@ -132,9 +133,17 @@ jobs:
             export SQLite3_ROOT="$(brew --prefix sqlite)"
           fi
           python scripts/test_package_release.py c/build ${{ matrix.library }}
+      - name: Upload package verification logs
+        if: always() && matrix.grpc == 'ON'
+        uses: actions/upload-artifact@v4
+        with:
+          name: package-test-logs-${{ matrix.os }}-${{ matrix.library }}-${{ matrix.config }}
+          path: c/build/package-test-logs
+          if-no-files-found: ignore
 
   gotel-sanitizer:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
@@ -159,10 +168,11 @@ jobs:
           -DCMAKE_C_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer"
           -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=address,undefined"
       - run: cmake --build c/build --parallel 4
-      - run: ctest --test-dir c/build --output-on-failure --parallel 4
+      - run: ctest --test-dir c/build --output-on-failure --parallel 4 --timeout 120 --interactive-debug-mode 0
 
   python:
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
@@ -188,6 +198,7 @@ jobs:
 
   typescript:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -201,6 +212,7 @@ jobs:
 
   full-stack:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
         with:
@@ -210,6 +222,7 @@ jobs:
         run: docker compose -f examples/full-stack/compose.yml down
 
   test:
+    timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
@@ -228,6 +241,7 @@ jobs:
 
   race:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
