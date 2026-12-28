@@ -332,7 +332,7 @@ requires-dist = [
     { name = "opentelemetry-instrumentation-logging", specifier = ">=0.66b1,<1" },
     { name = "opentelemetry-sdk", specifier = ">=1.30,<2" },
     { name = "redis", marker = "extra == 'redis'", specifier = ">=5,<8" },
-    { name = "sequel", git = "https://github.com/zfogg/sequel.git?rev=4d5882775ba8079862c1fde61b4599d659e98e0c" },
+    { name = "sequel", git = "https://github.com/zfogg/sequel.git?rev=9c8059871931b43c14903981e11579a36969b816" },
     { name = "sqlalchemy", extras = ["asyncio"], marker = "extra == 'sqlalchemy'", specifier = ">=2,<3" },
     { name = "temporalio", extras = ["opentelemetry"], marker = "extra == 'temporal'", specifier = ">=1.9,<2" },
 ]
@@ -1212,7 +1212,7 @@ wheels = [
 [[package]]
 name = "sequel"
 version = "0.5.0"
-source = { git = "https://github.com/zfogg/sequel.git?rev=4d5882775ba8079862c1fde61b4599d659e98e0c#4d5882775ba8079862c1fde61b4599d659e98e0c" }
+source = { git = "https://github.com/zfogg/sequel.git?rev=9c8059871931b43c14903981e11579a36969b816#9c8059871931b43c14903981e11579a36969b816" }
 
 [[package]]
 name = "setuptools"

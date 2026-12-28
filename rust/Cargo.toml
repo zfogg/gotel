@@ -42,7 +42,7 @@ async-trait = { version = "0.1", optional = true }
 opentelemetry-http = { version = "0.33.1", optional = true }
 opentelemetry-proto = { version = "0.33.1", default-features = false, features = ["gen-tonic-messages", "trace", "metrics", "logs"], optional = true }
 prost = { version = "0.14", optional = true }
-sequel = { git = "https://github.com/zfogg/sequel", rev = "4d5882775ba8079862c1fde61b4599d659e98e0c", version = "0.5.0", optional = true }
+sequel = { git = "https://github.com/zfogg/sequel", rev = "9c8059871931b43c14903981e11579a36969b816", version = "0.5.0", optional = true }
 opentelemetry = { version = "0.33.1", features = ["trace", "metrics", "logs"] }
 opentelemetry_sdk = { version = "0.33.1", features = ["trace", "metrics", "logs"] }
 opentelemetry-otlp = { version = "0.33.1", default-features = false, features = ["trace", "metrics", "logs", "http-proto", "http-json", "gzip-http", "zstd-http", "reqwest-blocking-client"], optional = true }
