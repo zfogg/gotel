@@ -15,6 +15,33 @@ typedef struct gotel_scope gotel_scope_t;
 
 enum { GOTEL_TRACES = 1, GOTEL_LOGS = 2, GOTEL_METRICS = 4, GOTEL_ALL = 7 };
 
+#define GOTEL_NS_PER_US UINT64_C(1000)
+#define GOTEL_NS_PER_MS UINT64_C(1000000)
+#define GOTEL_NS_PER_S UINT64_C(1000000000)
+#define GOTEL_NS_PER_MIN UINT64_C(60000000000)
+
+#define GOTEL_US_TO_NS(us) ((uint64_t)(us) * GOTEL_NS_PER_US)
+#define GOTEL_MS_TO_NS(ms) ((uint64_t)(ms) * GOTEL_NS_PER_MS)
+#define GOTEL_S_TO_NS(s) ((uint64_t)(s) * GOTEL_NS_PER_S)
+#define GOTEL_MIN_TO_NS(m) ((uint64_t)(m) * GOTEL_NS_PER_MIN)
+
+#define GOTEL_NS_TO_US(ns) ((double)(ns) / (double)GOTEL_NS_PER_US)
+#define GOTEL_NS_TO_MS(ns) ((double)(ns) / (double)GOTEL_NS_PER_MS)
+#define GOTEL_NS_TO_S(ns) ((double)(ns) / (double)GOTEL_NS_PER_S)
+
+/** Return a monotonic timestamp in nanoseconds suitable for gotel_options_t.monotonic_ns. */
+GOTEL_API uint64_t gotel_monotonic_now_ns(void);
+
+/** Return a Unix-epoch wall-clock timestamp in nanoseconds suitable for gotel_options_t.realtime_ns. */
+GOTEL_API uint64_t gotel_realtime_now_ns(void);
+
+#define GOTEL_NOW_MONOTONIC_NS() gotel_monotonic_now_ns()
+#define GOTEL_NOW_REALTIME_NS() gotel_realtime_now_ns()
+#define GOTEL_ELAPSED_NS(start_ns) (gotel_monotonic_now_ns() - (uint64_t)(start_ns))
+#define GOTEL_ELAPSED_US(start_ns) GOTEL_NS_TO_US(GOTEL_ELAPSED_NS(start_ns))
+#define GOTEL_ELAPSED_MS(start_ns) GOTEL_NS_TO_MS(GOTEL_ELAPSED_NS(start_ns))
+#define GOTEL_ELAPSED_S(start_ns) GOTEL_NS_TO_S(GOTEL_ELAPSED_NS(start_ns))
+
 typedef struct {
   const char *name;
   bool realtime;
@@ -189,6 +216,13 @@ GOTEL_API void gotel_outcome(gotel_scope_t *scope, gotel_outcome_t outcome, cons
 
 /** Finish a scope and restore the previous thread-local scope. */
 GOTEL_API void gotel_end(gotel_scope_t *scope);
+
+/** Return elapsed monotonic nanoseconds since scope started, or 0 if inactive. */
+GOTEL_API uint64_t gotel_scope_elapsed_ns(const gotel_scope_t *scope);
+
+#define GOTEL_SCOPE_ELAPSED_NS(scope) gotel_scope_elapsed_ns(scope)
+#define GOTEL_SCOPE_ELAPSED_MS(scope) GOTEL_NS_TO_MS(gotel_scope_elapsed_ns(scope))
+#define GOTEL_SCOPE_ELAPSED_S(scope) GOTEL_NS_TO_S(gotel_scope_elapsed_ns(scope))
 
 /** Cancel a scope without submitting its span to the exporter. */
 GOTEL_API void gotel_cancel(gotel_scope_t *scope);

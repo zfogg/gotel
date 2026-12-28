@@ -4,6 +4,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <string_view>
 #include <type_traits>
@@ -86,10 +87,14 @@ public:
   ~scope() { reset(); }
   scope(const scope &) = delete;
   scope &operator=(const scope &) = delete;
-  scope(scope &&other) noexcept : native_(other.native_), active_(other.active_) { other.active_ = false; }
+  scope(scope &&other) noexcept
+      : keepalive_(std::move(other.keepalive_)), native_(other.native_), active_(other.active_) {
+    other.active_ = false;
+  }
   scope &operator=(scope &&other) noexcept {
     if (this != &other) {
       reset();
+      keepalive_ = std::move(other.keepalive_);
       native_ = other.native_;
       active_ = other.active_;
       other.active_ = false;
@@ -100,15 +105,20 @@ public:
     if (active_)
       gotel_end(&native_);
     active_ = false;
+    keepalive_.reset();
   }
   void end() noexcept { reset(); }
   void cancel() noexcept {
     if (active_)
       gotel_cancel(&native_);
     active_ = false;
+    keepalive_.reset();
   }
   [[nodiscard]] bool active() const noexcept { return active_; }
   [[nodiscard]] context span_context() const noexcept { return context{native_.context}; }
+  [[nodiscard]] std::uint64_t elapsed_ns() const noexcept { return active_ ? gotel_scope_elapsed_ns(&native_) : 0; }
+  [[nodiscard]] double elapsed_ms() const noexcept { return GOTEL_NS_TO_MS(elapsed_ns()); }
+  [[nodiscard]] double elapsed_s() const noexcept { return GOTEL_NS_TO_S(elapsed_ns()); }
   void success() noexcept { gotel_outcome(&native_, GOTEL_OUTCOME_SUCCESS, nullptr); }
   void outcome(gotel_outcome_t result, std::string_view error_type = {}) noexcept;
   void fail(std::string_view type, std::string_view message) noexcept;
@@ -120,6 +130,9 @@ public:
 
 private:
   friend class host;
+  friend GOTEL_CXX_API scope start_span(std::size_t operation, const context *parent) noexcept;
+  friend GOTEL_CXX_API scope start_retained_span(std::size_t operation, const context *parent) noexcept;
+  std::shared_ptr<void> keepalive_;
   gotel_scope_t native_{};
   bool active_ = false;
 };
@@ -158,5 +171,115 @@ private:
   explicit host(gotel_host_t *native) : native_(native) {}
   gotel_host_t *native_ = nullptr;
 };
+
+/** Configuration for a process-wide RAII telemetry session with background tick thread. */
+struct session_config {
+  static constexpr std::size_t npos = static_cast<std::size_t>(-1);
+
+  std::string service_name;
+  std::string service_version;
+  std::string application_name;
+  std::string command_name;
+  std::string default_endpoint{"http://127.0.0.1:4318"};
+  /** Optional app-specific opt-in environment variable (e.g. "BEATGLASS_OTEL"). */
+  std::string enable_env_var;
+
+  const gotel_operation_t *operations = nullptr;
+  std::size_t operation_count = 0;
+  const gotel_metric_t *metrics = nullptr;
+  std::size_t metric_count = 0;
+
+  int argc = 0;
+  const char *const *argv = nullptr;
+  bool redact_command_args = true;
+  const gotel_command_rule_t *command_rules = nullptr;
+  std::size_t command_rule_count = 0;
+
+  bool enable_default_endpoint = false;
+  unsigned signals = GOTEL_ALL;
+  double realtime_sample_rate = 0.10;
+  std::uint32_t realtime_max_per_second = 20;
+  std::uint32_t metrics_interval_ms = 5000;
+  std::uint32_t tick_interval_ms = 100;
+  std::uint32_t flush_timeout_ms = 2000;
+
+  /** Optional GAUGE metric index for periodic process RSS sampling by the tick owner. */
+  std::size_t rss_metric_index = npos;
+  std::uint32_t rss_interval_ms = 5000;
+
+  /** Optional nonblocking deadlock/stall watchdog configuration. */
+  gotel_watchdog_options_t watchdog{};
+};
+
+namespace detail {
+struct session_state;
+} // namespace detail
+
+/** Lightweight monotonic nanosecond stopwatch built on gotel_monotonic_now_ns. */
+class timer {
+public:
+  timer() noexcept : start_ns_(GOTEL_NOW_MONOTONIC_NS()) {}
+  [[nodiscard]] std::uint64_t start_ns() const noexcept { return start_ns_; }
+  [[nodiscard]] std::uint64_t elapsed_ns() const noexcept { return GOTEL_ELAPSED_NS(start_ns_); }
+  [[nodiscard]] double elapsed_us() const noexcept { return GOTEL_ELAPSED_US(start_ns_); }
+  [[nodiscard]] double elapsed_ms() const noexcept { return GOTEL_ELAPSED_MS(start_ns_); }
+  [[nodiscard]] double elapsed_s() const noexcept { return GOTEL_ELAPSED_S(start_ns_); }
+  void reset() noexcept { start_ns_ = GOTEL_NOW_MONOTONIC_NS(); }
+
+private:
+  std::uint64_t start_ns_;
+};
+
+/**
+ * Process-wide RAII telemetry session managing a gotel host, standard OTEL_*
+ * environment activation, redacted command args, and a single background tick
+ * thread. Destruction stops the tick thread, drains pending telemetry, and
+ * uninstalls the active session cleanly.
+ */
+class GOTEL_CXX_API session {
+public:
+  explicit session(const session_config &config);
+  ~session() noexcept;
+  session(const session &) = delete;
+  session &operator=(const session &) = delete;
+  session(session &&) noexcept;
+  session &operator=(session &&) noexcept;
+
+  [[nodiscard]] bool is_active() const noexcept;
+  [[nodiscard]] bool flush() noexcept;
+  void shutdown() noexcept;
+  [[nodiscard]] gotel_host_t *native_host() const noexcept;
+
+private:
+  std::shared_ptr<detail::session_state> state_;
+};
+
+/** Return current process resident set size in bytes, or 0 if unavailable. */
+[[nodiscard]] GOTEL_CXX_API std::uint64_t process_rss_bytes() noexcept;
+
+/** Return whether a process-wide gotel::session is currently installed and active. */
+[[nodiscard]] GOTEL_CXX_API bool session_active() noexcept;
+
+/** Return the active thread's trace context, or an invalid context when inactive. */
+[[nodiscard]] GOTEL_CXX_API context current_context() noexcept;
+
+/** Start a span on the active session (no-op scope when inactive). */
+[[nodiscard]] GOTEL_CXX_API scope start_span(std::size_t operation, const context *parent = nullptr) noexcept;
+
+/** Start a retained diagnostic span on the active session (no-op scope when inactive). */
+[[nodiscard]] GOTEL_CXX_API scope start_retained_span(std::size_t operation, const context *parent = nullptr) noexcept;
+
+/** Record a metric on the active session (thread-safe, allocation-free, no-op when inactive). */
+GOTEL_CXX_API void record_metric(std::size_t metric, double value) noexcept;
+
+/** Emit a trace-correlated log on the active session (no-op when inactive). */
+GOTEL_CXX_API void log(otlp_severity_t severity, std::string_view body, const char *file = nullptr, int line = 0,
+                       const char *function = nullptr) noexcept;
+
+/**
+ * Acquire a shared lifetime token keeping the active session's gotel_host_t*
+ * alive until released (for example, for SQLite trace attachments).
+ */
+[[nodiscard]] GOTEL_CXX_API std::shared_ptr<void> retain_session_host(gotel_host_t **out_host) noexcept;
 
 } // namespace gotel

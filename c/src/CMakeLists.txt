@@ -107,7 +107,8 @@ endif()
   target_include_directories(gotel_cxx PUBLIC
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/cxx/include>
     $<INSTALL_INTERFACE:include>)
-  target_link_libraries(gotel_cxx PUBLIC gotel::gotel)
+  find_package(Threads REQUIRED)
+  target_link_libraries(gotel_cxx PUBLIC gotel::gotel PRIVATE Threads::Threads)
   if(_gotel_has_cxx27)
     target_compile_options(gotel_cxx PUBLIC "$<$<COMPILE_LANGUAGE:CXX>:${_gotel_cxx27_flag}>")
   endif()

@@ -1,8 +1,52 @@
+#if !defined(_WIN32) && !defined(_POSIX_C_SOURCE)
+#define _POSIX_C_SOURCE 200809L
+#endif
 #include "internal.h"
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#endif
+
+uint64_t gotel_monotonic_now_ns(void) {
+#ifdef _WIN32
+  static LARGE_INTEGER freq = {0};
+  if (!freq.QuadPart)
+    QueryPerformanceFrequency(&freq);
+  LARGE_INTEGER counter = {0};
+  QueryPerformanceCounter(&counter);
+  if (!freq.QuadPart)
+    return 0;
+  uint64_t ticks = (uint64_t)counter.QuadPart;
+  uint64_t hz = (uint64_t)freq.QuadPart;
+  return (ticks / hz) * GOTEL_NS_PER_S + ((ticks % hz) * GOTEL_NS_PER_S) / hz;
+#else
+  struct timespec ts = {0};
+  if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0)
+    return 0;
+  return (uint64_t)ts.tv_sec * GOTEL_NS_PER_S + (uint64_t)ts.tv_nsec;
+#endif
+}
+
+uint64_t gotel_realtime_now_ns(void) {
+  struct timespec ts = {0};
+  if (timespec_get(&ts, TIME_UTC) != TIME_UTC)
+    return 0;
+  return (uint64_t)ts.tv_sec * GOTEL_NS_PER_S + (uint64_t)ts.tv_nsec;
+}
+
+uint64_t gotel_scope_elapsed_ns(const gotel_scope_t *scope) {
+  if (!scope || !scope->active || !scope->host || !scope->host->options.monotonic_ns)
+    return 0;
+  uint64_t now = scope->host->options.monotonic_ns();
+  return now >= scope->started_ns ? now - scope->started_ns : 0;
+}
 static _Thread_local gotel_scope_t *current;
 static bool power_of_two(size_t n) { return n && !(n & (n - 1)); }
 otlp_status_t gotel_parse_signals(const char *text, unsigned *signals) {
@@ -353,7 +397,7 @@ void gotel_end(gotel_scope_t *s) {
   uint64_t elapsed = h->options.monotonic_ns() - s->started_ns;
   if (h->options.signals & GOTEL_METRICS) {
     gotel_measurement_t *m = &h->measurements[s->operation];
-    record_instrument(h, s->operation, (double)elapsed / 1e9);
+    record_instrument(h, s->operation, GOTEL_NS_TO_S(elapsed));
     atomic_fetch_add(&m->count, 1);
     atomic_fetch_add(&m->total_ns, elapsed);
     if (s->failed)
@@ -473,15 +517,15 @@ static void export_metrics(gotel_host_t *h) {
 }
 static otlp_status_t watchdog_poll(gotel_host_t *h, uint64_t now) {
   const gotel_watchdog_options_t *w = &h->options.watchdog;
-  if (!w->snapshot || (h->watchdog_poll_ns && now - h->watchdog_poll_ns < 1000000000ULL))
+  if (!w->snapshot || (h->watchdog_poll_ns && now - h->watchdog_poll_ns < GOTEL_S_TO_NS(1)))
     return OTLP_OK;
   h->watchdog_poll_ns = now;
   gotel_watchdog_snapshot_t snapshot = {0};
   if (!w->snapshot(w->context, &snapshot))
     return OTLP_OK;
-  size_t blocked = snapshot.wait_ns >= 2000000000ULL ? snapshot.blocked_threads : 0;
+  size_t blocked = snapshot.wait_ns >= GOTEL_S_TO_NS(2) ? snapshot.blocked_threads : 0;
   (void)gotel_metric_record(h, w->metric, (double)blocked);
-  if (!blocked || (h->watchdog_report_ns && now - h->watchdog_report_ns < 30000000000ULL))
+  if (!blocked || (h->watchdog_report_ns && now - h->watchdog_report_ns < GOTEL_S_TO_NS(30)))
     return OTLP_OK;
   h->watchdog_report_ns = now;
   gotel_scope_t scope = {0};
@@ -508,7 +552,7 @@ otlp_status_t gotel_tick(gotel_host_t *h) {
   otlp_status_t watchdog_status = watchdog_poll(h, now);
   if (watchdog_status != OTLP_OK)
     return watchdog_status;
-  uint64_t interval = (uint64_t)(h->options.metrics_interval_ms ? h->options.metrics_interval_ms : 10000) * 1000000;
+  uint64_t interval = GOTEL_MS_TO_NS(h->options.metrics_interval_ms ? h->options.metrics_interval_ms : 10000);
   if (now - h->last_metrics_ns >= interval) {
     export_metrics(h);
     h->last_metrics_ns = now;
