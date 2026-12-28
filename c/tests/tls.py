@@ -17,15 +17,29 @@ def run(endpoint, ca, success=True, env=None):
 with tempfile.TemporaryDirectory(prefix='gotel-tls-') as directory:
     root = Path(directory)
     def command(*args):
-        subprocess.run([openssl, *map(str, args)], cwd=root, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+        result = subprocess.run(
+            [openssl, *map(str, args)], cwd=root, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True
+        )
+        if result.returncode != 0:
+            if result.stderr:
+                sys.stderr.write(result.stderr)
+            result.check_returncode()
     command('req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-keyout', 'ca.key', '-out', 'ca.pem',
             '-days', '2', '-subj', '/CN=gotel-test-root', '-addext', 'basicConstraints=critical,CA:TRUE')
     command('req', '-newkey', 'rsa:2048', '-nodes', '-keyout', 'server.key', '-out', 'server.csr', '-subj', '/CN=localhost')
     (root/'extensions').write_text('subjectAltName=DNS:localhost,IP:127.0.0.1\nbasicConstraints=critical,CA:FALSE\nextendedKeyUsage=serverAuth\n')
     command('x509', '-req', '-in', 'server.csr', '-CA', 'ca.pem', '-CAkey', 'ca.key', '-CAcreateserial',
             '-out', 'server.pem', '-days', '1', '-extfile', 'extensions')
-    command('x509', '-req', '-in', 'server.csr', '-CA', 'ca.pem', '-CAkey', 'ca.key', '-CAcreateserial',
-            '-out', 'expired.pem', '-days', '0', '-extfile', 'extensions')
+    # OpenSSL 4+ rejects `-days 0`; issue an explicitly backdated leaf with `openssl ca`.
+    (root/'index.txt').write_text('')
+    (root/'serial').write_text('1000\n')
+    (root/'ca.cnf').write_text(
+        '[ca]\ndefault_ca = test_ca\n[test_ca]\ndatabase = index.txt\nnew_certs_dir = .\n'
+        'serial = serial\ndefault_md = sha256\npolicy = policy_any\n[policy_any]\ncommonName = supplied\n'
+    )
+    command('ca', '-batch', '-notext', '-config', 'ca.cnf', '-cert', 'ca.pem', '-keyfile', 'ca.key',
+            '-in', 'server.csr', '-out', 'expired.pem', '-startdate', '240101000000Z', '-enddate', '240102000000Z',
+            '-extfile', 'extensions')
     def context(version, certificate='server.pem'):
         ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         ctx.minimum_version = ctx.maximum_version = version
