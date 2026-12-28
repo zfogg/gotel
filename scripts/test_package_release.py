@@ -19,7 +19,9 @@ def check(build, linkage):
     tag = (
         "v" + json.loads((ROOT / "package.json").read_text(encoding="utf-8"))["version"]
     )
-    with tempfile.TemporaryDirectory(prefix="gotel-package-") as directory:
+    with tempfile.TemporaryDirectory(
+        prefix="gotel-package-", ignore_cleanup_errors=True
+    ) as directory:
         path = package_c(
             tag,
             build,
