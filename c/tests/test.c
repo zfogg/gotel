@@ -315,6 +315,12 @@ static void wire(const char *endpoint, unsigned signals) {
   CHECK(gotel_metric_record(h, 1, NAN) == OTLP_ERR_INVALID_ARGUMENT);
   gotel_scope_t root;
   gotel_begin(h, &root, 0, NULL);
+  gotel_attr_string(&root, "test.str", "ok");
+  gotel_attr_int(&root, "test.int", 42);
+  gotel_attr_double(&root, "test.double", 128.5);
+  gotel_attr_bool(&root, "test.bool", true);
+  gotel_attr_double(NULL, "ignored", 1.0);
+  gotel_attr_bool(NULL, "ignored", false);
   gotel_log(h, OTLP_SEVERITY_INFO, "wire message");
   CHECK(gotel_test_clock_advance(5000000) == OTLP_OK);
   gotel_error(&root, "fixture.error", "wire failure");

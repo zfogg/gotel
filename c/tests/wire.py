@@ -39,6 +39,15 @@ try:
             root = next(s for s in spans if s[5] == [b"test.cli"])
             assert fields(root[15][0])[3] == [2]
             assert len(root[1][0]) == 16 and len(root[2][0]) == 8
+            root_attrs = {
+                entry[1][0]: fields(entry[2][0])
+                for raw in root.get(9, [])
+                for entry in [fields(raw)]
+            }
+            assert root_attrs[b"test.str"][1] == [b"ok"]
+            assert root_attrs[b"test.int"][3] == [42]
+            assert struct.unpack("<d", root_attrs[b"test.double"][4][0])[0] == 128.5
+            assert root_attrs[b"test.bool"][2] == [1]
             assert all(
                 struct.unpack("<Q", s[8][0])[0] >= struct.unpack("<Q", s[7][0])[0]
                 for s in spans

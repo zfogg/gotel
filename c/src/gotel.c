@@ -393,6 +393,14 @@ void gotel_attr_int(gotel_scope_t *s, const char *k, int64_t v) {
   if (s && s->span && k)
     otlp_span_set_attribute_int(s->span, k, v);
 }
+void gotel_attr_double(gotel_scope_t *s, const char *k, double v) {
+  if (s && s->span && k)
+    otlp_span_set_attribute_double(s->span, k, v);
+}
+void gotel_attr_bool(gotel_scope_t *s, const char *k, bool v) {
+  if (s && s->span && k)
+    otlp_span_set_attribute_bool(s->span, k, v);
+}
 void gotel_log_at(gotel_host_t *h, otlp_severity_t severity, const char *body, const char *file, int line,
                   const char *function) {
   if (!h || !(h->options.signals & GOTEL_LOGS) || !body)

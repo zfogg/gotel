@@ -70,7 +70,8 @@ if(PROJECT_IS_TOP_LEVEL OR GOTEL_INSTALL)
     DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}")
 endif()
 
-option(GOTEL_BUILD_CXX "Build the C++27 facade" ON)
+option(GOTEL_BUILD_CXX "Build the C++ facade" ON)
+option(GOTEL_CXX_USE_LIBCXX "Prefer libc++ when building gotel_cxx with Clang" ${PROJECT_IS_TOP_LEVEL})
 if(GOTEL_BUILD_CXX)
   # CMake does not yet map C++27 for Clang, even when Clang supports it.
   if(GOTEL_CXX_STANDARD STREQUAL "27" AND CMAKE_CXX_COMPILER_ID STREQUAL "Clang" AND
@@ -110,7 +111,7 @@ endif()
   if(_gotel_has_cxx27)
     target_compile_options(gotel_cxx PUBLIC "$<$<COMPILE_LANGUAGE:CXX>:${_gotel_cxx27_flag}>")
   endif()
-  if(CMAKE_CXX_COMPILER_ID MATCHES "Clang" AND NOT MSVC)
+  if(GOTEL_CXX_USE_LIBCXX AND CMAKE_CXX_COMPILER_ID MATCHES "Clang" AND NOT MSVC)
     find_library(GOTEL_LIBCXX NAMES c++ libc++ libcxx)
     if(GOTEL_LIBCXX)
       target_compile_options(gotel_cxx PUBLIC -stdlib=libc++)

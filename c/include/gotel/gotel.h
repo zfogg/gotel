@@ -139,11 +139,11 @@ typedef struct {
  * A base URL keeps its path prefix and gains `/v1/<signal>`. Apply explicit
  * application overrides after this call. Empty environment values are unset. */
 GOTEL_API otlp_status_t gotel_options_apply_env(gotel_options_t *options, gotel_env_storage_t *storage,
-                                      const char *default_base_endpoint);
+                                                const char *default_base_endpoint);
 
 /** Set the base endpoint using caller-owned environment storage. */
 GOTEL_API otlp_status_t gotel_options_set_endpoint(gotel_options_t *options, gotel_env_storage_t *storage,
-                                         const char *base_endpoint);
+                                                   const char *base_endpoint);
 
 typedef struct gotel_scope {
   gotel_host_t *host;
@@ -173,7 +173,8 @@ GOTEL_API gotel_context_t gotel_operation_parent(gotel_context_t parent, gotel_p
  * the original dropped scope is never mutated. Returns false if capped/invalid.
  * Cap is realtime_max_per_second, or 10/s when it is zero. Call gotel_end when
  * true. This is for errors discovered after head sampling, not retroactive sampling. */
-GOTEL_API bool gotel_begin_retained(gotel_host_t *host, gotel_scope_t *scope, size_t operation, const gotel_context_t *parent);
+GOTEL_API bool gotel_begin_retained(gotel_host_t *host, gotel_scope_t *scope, size_t operation,
+                                    const gotel_context_t *parent);
 
 typedef enum {
   GOTEL_OUTCOME_SUCCESS,
@@ -222,12 +223,13 @@ typedef struct {
 
 /** Initialize owned command metadata with the default sanitization policy. */
 GOTEL_API otlp_status_t gotel_command_args_init(gotel_command_args_t *args, const char *application_name,
-                                      const char *command_name, int argc, const char *const *argv);
+                                                const char *command_name, int argc, const char *const *argv);
 
 /** The default initializer sanitizes. With sanitize=false, init_ex copies argv
  * verbatim, including the executable path and option values. */
 GOTEL_API otlp_status_t gotel_command_args_init_ex(gotel_command_args_t *args, const char *application_name,
-                                         const char *command_name, int argc, const char *const *argv, bool sanitize);
+                                                   const char *command_name, int argc, const char *const *argv,
+                                                   bool sanitize);
 
 typedef enum {
   GOTEL_COMMAND_REDACT_NONE,
@@ -266,8 +268,8 @@ typedef struct {
  * (-Ksecret) and long assignments (--key=secret) are supported. Sensitive short
  * options within clusters match conservatively; removal drops the whole token. */
 GOTEL_API otlp_status_t gotel_command_args_init_policy(gotel_command_args_t *args, const char *application_name,
-                                             const char *command_name, int argc, const char *const *argv,
-                                             const gotel_command_policy_t *policy);
+                                                       const char *command_name, int argc, const char *const *argv,
+                                                       const gotel_command_policy_t *policy);
 
 /** Release the owned command metadata. */
 GOTEL_API void gotel_command_args_destroy(gotel_command_args_t *args);
@@ -281,14 +283,20 @@ GOTEL_API void gotel_attr_string(gotel_scope_t *scope, const char *key, const ch
 /** Set an integer attribute on the scope. */
 GOTEL_API void gotel_attr_int(gotel_scope_t *scope, const char *key, int64_t value);
 
+/** Set a floating-point attribute on the scope. */
+GOTEL_API void gotel_attr_double(gotel_scope_t *scope, const char *key, double value);
+
+/** Set a boolean attribute on the scope. */
+GOTEL_API void gotel_attr_bool(gotel_scope_t *scope, const char *key, bool value);
+
 /** Explicit source metadata is available to adapters that already capture the
  * original call site. The old six-argument symbol remains for existing binaries. */
 GOTEL_API void gotel_log_at(gotel_host_t *host, otlp_severity_t severity, const char *body, const char *file, int line,
-                  const char *function);
+                            const char *function);
 
 /** Emit a log with an explicit source location; see gotel_log_at. */
 GOTEL_API void gotel_log(gotel_host_t *host, otlp_severity_t severity, const char *body, const char *file, int line,
-               const char *function);
+                         const char *function);
 
 /** Three arguments capture the call site in development builds. The legacy
  * six-argument form accepts an existing location. Optimized builds omit both
@@ -319,8 +327,8 @@ GOTEL_API void gotel_log(gotel_host_t *host, otlp_severity_t severity, const cha
 /** Safe bounded HTTP naming. Returns overflow rather than truncating identities.
  * Client URL excludes userinfo/query/fragment and normalizes common ID segments.
  * Server target is a caller-supplied route template, never a raw request path. */
-GOTEL_API otlp_status_t gotel_http_name(char *output, size_t capacity, const char *prefix, bool server, const char *method,
-                              const char *target);
+GOTEL_API otlp_status_t gotel_http_name(char *output, size_t capacity, const char *prefix, bool server,
+                                        const char *method, const char *target);
 
 /** Attach HTTP method and response status attributes. */
 GOTEL_API void gotel_http_attributes(gotel_scope_t *scope, const char *method, int status);
