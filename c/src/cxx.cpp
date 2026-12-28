@@ -61,6 +61,19 @@ bool should_activate(const session_config &config) noexcept {
 
 namespace detail {
 
+struct scope_state {
+  std::shared_ptr<void> keepalive;
+  gotel_scope_t native{};
+  bool active = false;
+
+  ~scope_state() noexcept {
+    if (active) {
+      gotel_end(&native);
+      active = false;
+    }
+  }
+};
+
 struct session_state {
   gotel_host_t *host = nullptr;
   std::size_t rss_metric_index = session_config::npos;
@@ -167,29 +180,70 @@ std::string error::message() const {
   return "Gotel operation failed (status " + std::to_string(static_cast<int>(code)) + ")";
 }
 
+scope::~scope() noexcept { reset(); }
+scope::scope(scope &&other) noexcept = default;
+scope &scope::operator=(scope &&other) noexcept {
+  if (this != &other) {
+    reset();
+    state_ = std::move(other.state_);
+  }
+  return *this;
+}
+
+void scope::reset() noexcept {
+  if (state_ && state_->active) {
+    gotel_end(&state_->native);
+    state_->active = false;
+  }
+  state_.reset();
+}
+
+void scope::cancel() noexcept {
+  if (state_ && state_->active) {
+    gotel_cancel(&state_->native);
+    state_->active = false;
+  }
+  state_.reset();
+}
+
+bool scope::active() const noexcept { return state_ && state_->active; }
+
+context scope::span_context() const noexcept {
+  return (state_ && state_->active) ? context{state_->native.context} : context{};
+}
+
+std::uint64_t scope::elapsed_ns() const noexcept {
+  return (state_ && state_->active) ? gotel_scope_elapsed_ns(&state_->native) : 0;
+}
+
+void scope::success() noexcept {
+  if (state_ && state_->active)
+    gotel_outcome(&state_->native, GOTEL_OUTCOME_SUCCESS, nullptr);
+}
+
 void scope::outcome(gotel_outcome_t result, std::string_view error_type) noexcept {
-  if (!active_)
+  if (!state_ || !state_->active)
     return;
   if (error_type.empty()) {
-    gotel_outcome(&native_, result, nullptr);
+    gotel_outcome(&state_->native, result, nullptr);
     return;
   }
   try {
     std::string type_copy(error_type);
-    gotel_outcome(&native_, result, type_copy.c_str());
+    gotel_outcome(&state_->native, result, type_copy.c_str());
   } catch (...) {
-    gotel_outcome(&native_, result, nullptr);
+    gotel_outcome(&state_->native, result, nullptr);
   }
 }
 
 void scope::fail(std::string_view type, std::string_view message) noexcept {
-  if (!active_)
+  if (!state_ || !state_->active)
     return;
   try {
     std::string type_copy(type), message_copy(message);
-    gotel_error(&native_, type_copy.c_str(), message_copy.c_str());
+    gotel_error(&state_->native, type_copy.c_str(), message_copy.c_str());
   } catch (...) {
-    gotel_error(&native_, "unknown", "");
+    gotel_error(&state_->native, "unknown", "");
   }
 }
 
@@ -200,41 +254,41 @@ void scope::set(std::string_view key, const char *value) noexcept {
 }
 
 void scope::set(std::string_view key, std::string_view value) noexcept {
-  if (!active_ || key.empty())
+  if (!state_ || !state_->active || key.empty())
     return;
   try {
     std::string key_copy(key), value_copy(value);
-    gotel_attr_string(&native_, key_copy.c_str(), value_copy.c_str());
+    gotel_attr_string(&state_->native, key_copy.c_str(), value_copy.c_str());
   } catch (...) {
   }
 }
 
 void scope::set(std::string_view key, std::int64_t value) noexcept {
-  if (!active_ || key.empty())
+  if (!state_ || !state_->active || key.empty())
     return;
   try {
     std::string key_copy(key);
-    gotel_attr_int(&native_, key_copy.c_str(), value);
+    gotel_attr_int(&state_->native, key_copy.c_str(), value);
   } catch (...) {
   }
 }
 
 void scope::set(std::string_view key, double value) noexcept {
-  if (!active_ || key.empty())
+  if (!state_ || !state_->active || key.empty())
     return;
   try {
     std::string key_copy(key);
-    gotel_attr_double(&native_, key_copy.c_str(), value);
+    gotel_attr_double(&state_->native, key_copy.c_str(), value);
   } catch (...) {
   }
 }
 
 void scope::set(std::string_view key, bool value) noexcept {
-  if (!active_ || key.empty())
+  if (!state_ || !state_->active || key.empty())
     return;
   try {
     std::string key_copy(key);
-    gotel_attr_bool(&native_, key_copy.c_str(), value);
+    gotel_attr_bool(&state_->native, key_copy.c_str(), value);
   } catch (...) {
   }
 }
@@ -249,16 +303,28 @@ expected<host, error> host::create(const gotel_options_t &options) {
 
 expected<scope, error> host::start(std::size_t operation, const context *parent) noexcept {
   scope result;
-  auto value = parent ? parent->native() : gotel_context_t{};
-  gotel_begin(native_, &result.native_, operation, parent ? &value : nullptr);
-  result.active_ = result.native_.active;
+  try {
+    auto st = std::make_unique<detail::scope_state>();
+    auto value = parent ? parent->native() : gotel_context_t{};
+    gotel_begin(native_, &st->native, operation, parent ? &value : nullptr);
+    st->active = st->native.active;
+    if (st->active)
+      result.state_ = std::move(st);
+  } catch (...) {
+  }
   return result;
 }
 
 scope host::start_retained(std::size_t operation, const context *parent) noexcept {
   scope result;
-  auto value = parent ? parent->native() : gotel_context_t{};
-  result.active_ = gotel_begin_retained(native_, &result.native_, operation, parent ? &value : nullptr);
+  try {
+    auto st = std::make_unique<detail::scope_state>();
+    auto value = parent ? parent->native() : gotel_context_t{};
+    st->active = gotel_begin_retained(native_, &st->native, operation, parent ? &value : nullptr);
+    if (st->active)
+      result.state_ = std::move(st);
+  } catch (...) {
+  }
   return result;
 }
 
@@ -419,11 +485,17 @@ scope start_span(std::size_t operation, const context *parent) noexcept {
   auto s = acquire_active_session();
   if (!s || !s->host)
     return result;
-  auto value = parent ? parent->native() : gotel_context_t{};
-  gotel_begin(s->host, &result.native_, operation, parent ? &value : nullptr);
-  result.active_ = result.native_.active;
-  if (result.active_)
-    result.keepalive_ = std::move(s);
+  try {
+    auto st = std::make_unique<detail::scope_state>();
+    auto value = parent ? parent->native() : gotel_context_t{};
+    gotel_begin(s->host, &st->native, operation, parent ? &value : nullptr);
+    st->active = st->native.active;
+    if (st->active) {
+      st->keepalive = std::move(s);
+      result.state_ = std::move(st);
+    }
+  } catch (...) {
+  }
   return result;
 }
 
@@ -432,10 +504,16 @@ scope start_retained_span(std::size_t operation, const context *parent) noexcept
   auto s = acquire_active_session();
   if (!s || !s->host)
     return result;
-  auto value = parent ? parent->native() : gotel_context_t{};
-  result.active_ = gotel_begin_retained(s->host, &result.native_, operation, parent ? &value : nullptr);
-  if (result.active_)
-    result.keepalive_ = std::move(s);
+  try {
+    auto st = std::make_unique<detail::scope_state>();
+    auto value = parent ? parent->native() : gotel_context_t{};
+    st->active = gotel_begin_retained(s->host, &st->native, operation, parent ? &value : nullptr);
+    if (st->active) {
+      st->keepalive = std::move(s);
+      result.state_ = std::move(st);
+    }
+  } catch (...) {
+  }
   return result;
 }
 

@@ -81,45 +81,28 @@ private:
   gotel_context_t value_{};
 };
 
+namespace detail {
+struct scope_state;
+struct session_state;
+} // namespace detail
+
 class GOTEL_CXX_API scope {
 public:
-  scope() = default;
-  ~scope() { reset(); }
+  scope() noexcept = default;
+  ~scope() noexcept;
   scope(const scope &) = delete;
   scope &operator=(const scope &) = delete;
-  scope(scope &&other) noexcept
-      : keepalive_(std::move(other.keepalive_)), native_(other.native_), active_(other.active_) {
-    other.active_ = false;
-  }
-  scope &operator=(scope &&other) noexcept {
-    if (this != &other) {
-      reset();
-      keepalive_ = std::move(other.keepalive_);
-      native_ = other.native_;
-      active_ = other.active_;
-      other.active_ = false;
-    }
-    return *this;
-  }
-  void reset() noexcept {
-    if (active_)
-      gotel_end(&native_);
-    active_ = false;
-    keepalive_.reset();
-  }
+  scope(scope &&other) noexcept;
+  scope &operator=(scope &&other) noexcept;
+  void reset() noexcept;
   void end() noexcept { reset(); }
-  void cancel() noexcept {
-    if (active_)
-      gotel_cancel(&native_);
-    active_ = false;
-    keepalive_.reset();
-  }
-  [[nodiscard]] bool active() const noexcept { return active_; }
-  [[nodiscard]] context span_context() const noexcept { return context{native_.context}; }
-  [[nodiscard]] std::uint64_t elapsed_ns() const noexcept { return active_ ? gotel_scope_elapsed_ns(&native_) : 0; }
+  void cancel() noexcept;
+  [[nodiscard]] bool active() const noexcept;
+  [[nodiscard]] context span_context() const noexcept;
+  [[nodiscard]] std::uint64_t elapsed_ns() const noexcept;
   [[nodiscard]] double elapsed_ms() const noexcept { return GOTEL_NS_TO_MS(elapsed_ns()); }
   [[nodiscard]] double elapsed_s() const noexcept { return GOTEL_NS_TO_S(elapsed_ns()); }
-  void success() noexcept { gotel_outcome(&native_, GOTEL_OUTCOME_SUCCESS, nullptr); }
+  void success() noexcept;
   void outcome(gotel_outcome_t result, std::string_view error_type = {}) noexcept;
   void fail(std::string_view type, std::string_view message) noexcept;
   void set(std::string_view key, const char *value) noexcept;
@@ -132,9 +115,7 @@ private:
   friend class host;
   friend GOTEL_CXX_API scope start_span(std::size_t operation, const context *parent) noexcept;
   friend GOTEL_CXX_API scope start_retained_span(std::size_t operation, const context *parent) noexcept;
-  std::shared_ptr<void> keepalive_;
-  gotel_scope_t native_{};
-  bool active_ = false;
+  std::unique_ptr<detail::scope_state> state_;
 };
 
 class GOTEL_CXX_API host {
@@ -210,10 +191,6 @@ struct session_config {
   /** Optional nonblocking deadlock/stall watchdog configuration. */
   gotel_watchdog_options_t watchdog{};
 };
-
-namespace detail {
-struct session_state;
-} // namespace detail
 
 /** Lightweight monotonic nanosecond stopwatch built on gotel_monotonic_now_ns. */
 class timer {

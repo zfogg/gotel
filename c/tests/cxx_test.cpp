@@ -135,11 +135,21 @@ int main() {
     assert(sess.native_host() != nullptr);
 
     auto s = gotel::start_span(0);
-    assert(s.active());
+    auto moved = std::move(s);
+    assert(!s.active());
+    assert(moved.active());
     const auto ctx = gotel::current_context();
-    assert(ctx.native().valid);
-    s.set("session.ok", true);
-    s.set("session.ratio", 0.75);
+    assert(ctx.native().valid && ctx.native().sampled);
+    {
+      auto child = gotel::start_span(2);
+      assert(child.active());
+      assert(gotel::current_context().native().valid);
+      assert(child.elapsed_ns() >= 0);
+    }
+    const auto restored = gotel::current_context();
+    assert(restored.native().valid && restored.native().sampled);
+    moved.set("session.ok", true);
+    moved.set("session.ratio", 0.75);
     gotel::record_metric(0, 2.0);
     gotel::log(OTLP_SEVERITY_INFO, "session correlated log");
 
@@ -159,7 +169,8 @@ int main() {
     sqlite3_close(db);
 #endif
 
-    s.end();
+    moved.end();
+    assert(!gotel::current_context().native().valid);
     sess.shutdown();
     assert(!sess.is_active());
     assert(!gotel::session_active());
