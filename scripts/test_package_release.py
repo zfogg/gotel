@@ -73,7 +73,7 @@ def check(build, linkage):
                 consumer,
                 "-G",
                 "Ninja",
-                f"-DPACKAGE_ROOT={root}",
+                f"-DPACKAGE_ROOT={root.as_posix()}",
                 *options,
             ],
             check=True,
