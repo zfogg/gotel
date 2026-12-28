@@ -101,8 +101,8 @@ github.com/yuin/goldmark v1.2.1/go.mod h1:3hX8gzYuyVAZsxl0MRgGTJEmQBFcNTphYh9dec
 github.com/yuin/goldmark v1.3.5/go.mod h1:mwnBkeHKe2W/ZEtQ+71ViKU8L12m81fl3OWwC1Zlc8k=
 github.com/zeebo/xxh3 v1.1.0 h1:s7DLGDK45Dyfg7++yxI0khrfwq9661w9EN78eP/UZVs=
 github.com/zeebo/xxh3 v1.1.0/go.mod h1:IisAie1LELR4xhVinxWS5+zf1lA4p0MW4T+w+W07F5s=
-github.com/zfogg/sequel v0.5.1-0.20261227000702-27a13152f69d h1:QorrlibKvJK4kevgvI2Ra3OXVyGM2Sr24Q2nuK5H5OM=
-github.com/zfogg/sequel v0.5.1-0.20261227000702-27a13152f69d/go.mod h1:ra3wI+JxxpmqCdtreXQgYooB74Ov5iCN3tfYKh4WxnI=
+github.com/zfogg/sequel v0.5.1-0.20261228061315-4d5882775ba8 h1:74k+MDUNAhh2x8wyeISUPrMIeOHz9oJuc/U43X59fK0=
+github.com/zfogg/sequel v0.5.1-0.20261228061315-4d5882775ba8/go.mod h1:ra3wI+JxxpmqCdtreXQgYooB74Ov5iCN3tfYKh4WxnI=
 go.opentelemetry.io/auto/sdk v1.2.1 h1:jXsnJ4Lmnqd11kwkBV2LgLoFMZKizbCi5fNZ/ipaZ64=
 go.opentelemetry.io/auto/sdk v1.2.1/go.mod h1:KRTj+aOaElaLi+wW1kO/DZRXwkF4C5xPbEe3ZiIhN7Y=
 go.opentelemetry.io/contrib/bridges/otelslog v0.19.0 h1:5RgvxieNq9tS3ewrV1vnODvbHPfKUIJcYtF9Cvz+6aQ=
