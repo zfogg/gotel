@@ -108,6 +108,16 @@ if(GOTEL_BUILD_TESTS)
   add_test(NAME gotel-wire COMMAND ${Python3_EXECUTABLE}
     ${CMAKE_CURRENT_SOURCE_DIR}/wire.py $<TARGET_FILE:gotel-test> ${GOTEL_WITH_SQLITE} $<CONFIG>)
 
+  if(GOTEL_BUILD_CXX)
+    add_executable(gotel-cxx-test cxx_test.cpp)
+    set_target_properties(gotel-cxx-test PROPERTIES
+      CXX_STANDARD ${GOTEL_CXX_STANDARD}
+      CXX_STANDARD_REQUIRED YES
+      CXX_EXTENSIONS NO)
+    target_link_libraries(gotel-cxx-test PRIVATE gotel::cxx gotel::testing)
+    add_test(NAME gotel-cxx COMMAND gotel-cxx-test)
+  endif()
+
   if(WIN32)
     get_property(_gotel_tests DIRECTORY PROPERTY TESTS)
     foreach(_test IN LISTS _gotel_tests)

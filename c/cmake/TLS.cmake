@@ -54,6 +54,12 @@ foreach(_source IN LISTS _sources)
   if(_name STREQUAL "exporter.c" OR _name STREQUAL "exporter_sync.c")
     if(_name STREQUAL "exporter.c")
       set(_signal_index "s")
+      # Keep pending[] frozen while that signal has an HTTP POST in flight so
+      # clear_in_flight_batch() cannot free newly queued unsent items.
+      string(REPLACE
+        "/* 1. Drain all three queues into their pending arrays. */\n\t\tfor (s = 0; s < 3; s++)\n\t\t{"
+        "/* 1. Drain all three queues into their pending arrays. */\n\t\tfor (s = 0; s < 3; s++)\n\t\t{\n\t\t\tif (e->in_flight && e->in_flight_signal == s)\n\t\t\t\tcontinue;"
+        _code "${_code}")
     else()
       set(_signal_index "signal")
     endif()
