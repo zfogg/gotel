@@ -18,11 +18,16 @@
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
 #ifndef PSAPI_VERSION
 #define PSAPI_VERSION 2
 #endif
-#include <psapi.h>
+// clang-format off
 #include <windows.h>
+#include <psapi.h>
+// clang-format on
 #endif
 
 namespace gotel {
@@ -180,12 +185,14 @@ std::string error::message() const {
   return "Gotel operation failed (status " + std::to_string(static_cast<int>(code)) + ")";
 }
 
+scope::scope() noexcept = default;
 scope::~scope() noexcept { reset(); }
-scope::scope(scope &&other) noexcept = default;
+scope::scope(scope &&other) noexcept : state_(other.state_) { other.state_ = nullptr; }
 scope &scope::operator=(scope &&other) noexcept {
   if (this != &other) {
     reset();
-    state_ = std::move(other.state_);
+    state_ = other.state_;
+    other.state_ = nullptr;
   }
   return *this;
 }
@@ -195,7 +202,8 @@ void scope::reset() noexcept {
     gotel_end(&state_->native);
     state_->active = false;
   }
-  state_.reset();
+  delete state_;
+  state_ = nullptr;
 }
 
 void scope::cancel() noexcept {
@@ -203,7 +211,8 @@ void scope::cancel() noexcept {
     gotel_cancel(&state_->native);
     state_->active = false;
   }
-  state_.reset();
+  delete state_;
+  state_ = nullptr;
 }
 
 bool scope::active() const noexcept { return state_ && state_->active; }
@@ -309,7 +318,7 @@ expected<scope, error> host::start(std::size_t operation, const context *parent)
     gotel_begin(native_, &st->native, operation, parent ? &value : nullptr);
     st->active = st->native.active;
     if (st->active)
-      result.state_ = std::move(st);
+      result.state_ = st.release();
   } catch (...) {
   }
   return result;
@@ -322,7 +331,7 @@ scope host::start_retained(std::size_t operation, const context *parent) noexcep
     auto value = parent ? parent->native() : gotel_context_t{};
     st->active = gotel_begin_retained(native_, &st->native, operation, parent ? &value : nullptr);
     if (st->active)
-      result.state_ = std::move(st);
+      result.state_ = st.release();
   } catch (...) {
   }
   return result;
@@ -492,7 +501,7 @@ scope start_span(std::size_t operation, const context *parent) noexcept {
     st->active = st->native.active;
     if (st->active) {
       st->keepalive = std::move(s);
-      result.state_ = std::move(st);
+      result.state_ = st.release();
     }
   } catch (...) {
   }
@@ -510,7 +519,7 @@ scope start_retained_span(std::size_t operation, const context *parent) noexcept
     st->active = gotel_begin_retained(s->host, &st->native, operation, parent ? &value : nullptr);
     if (st->active) {
       st->keepalive = std::move(s);
-      result.state_ = std::move(st);
+      result.state_ = st.release();
     }
   } catch (...) {
   }

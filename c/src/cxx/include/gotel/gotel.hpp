@@ -88,7 +88,7 @@ struct session_state;
 
 class GOTEL_CXX_API scope {
 public:
-  scope() noexcept = default;
+  scope() noexcept;
   ~scope() noexcept;
   scope(const scope &) = delete;
   scope &operator=(const scope &) = delete;
@@ -115,7 +115,7 @@ private:
   friend class host;
   friend GOTEL_CXX_API scope start_span(std::size_t operation, const context *parent) noexcept;
   friend GOTEL_CXX_API scope start_retained_span(std::size_t operation, const context *parent) noexcept;
-  std::unique_ptr<detail::scope_state> state_;
+  detail::scope_state *state_ = nullptr;
 };
 
 class GOTEL_CXX_API host {
